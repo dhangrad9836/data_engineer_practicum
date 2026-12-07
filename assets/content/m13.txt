@@ -1,0 +1,384 @@
+=== m13l1 | Capstone spec and architecture | 25
+
+## The brief
+
+Build **IODP**, an imaging operations data platform, from a clean machine to a working dashboard with one command. It must be reproducible, tested, documented and explainable.
+
+This lesson is the contract. Everything you build is checked against it, and everything in it is something an employer can evaluate in ten minutes.
+
+## Functional requirements
+
+| # | Requirement | Evidence |
+| --- | --- | --- |
+| F1 | Generate four synthetic sources deterministically | `make seed` produces identical files twice |
+| F2 | Load them into `raw` idempotently | Two runs, identical counts and checksum |
+| F3 | Build staging models, one per source | `dbt build` green; grain tests pass |
+| F4 | Build `fct_exams` plus four dimensions | Lineage graph; grain documented |
+| F5 | Build four marts answering the four questions | `mart_room_daily`, `mart_noshow_rate`, `mart_protocol_durations`, `mart_throughput_daily` |
+| F6 | Capture room history (SCD2) | Snapshot with one `is_current` per room |
+| F7 | Orchestrate the whole thing daily | Airflow DAG, green run, retries, failure path |
+| F8 | Gate quality before publishing | Volume + freshness + dbt tests fail closed |
+| F9 | Publish a dashboard | Four tiles + freshness tile, filters working |
+| F10 | Run in CI | Green Actions run on PR |
+| F11 | Document architecture, model, decisions, runbook | `docs/` complete |
+| F12 | Prove idempotency | Checksum proof in `docs/` |
+
+## Non-goals, stated deliberately
+
+- **No PHI, no real hospital integration.** Synthetic only.
+- **No streaming.** Daily batch is the right choice; justify it in the README.
+- **No cloud deployment required.** Optional stretch; the local stack must work first.
+- **No authentication on Metabase.** It runs locally; say so rather than pretending.
+
+Writing non-goals is senior behaviour: it shows you scoped the work.
+
+## Architecture
+
+```
+┌───────────────┐   generate (seeded)   ┌──────────────────┐
+│  generator    │──────────────────────▶│   data/raw/*.csv │
+└───────────────┘                       └────────┬─────────┘
+                                                 │ Airflow: check_sources → freshness
+                                                 ▼
+                                      ┌────────────────────┐
+                                      │ loader (COPY, tx)  │──▶ raw.exams, raw.scanner_events
+                                      └────────┬───────────┘    raw.rooms, raw.staffing
+                                               │
+                                    dbt: sources → staging → marts
+                                               ▼
+                    ┌───────────────────────────────────────────────┐
+                    │ staging.stg_*        (cleaned, 1:1)           │
+                    │ marts.dim_*          (date, room, protocol)   │
+                    │ marts.fct_exams      (grain: accession_id)    │
+                    │ marts.mart_*         (aggregates for BI)      │
+                    └───────────────────┬───────────────────────────┘
+                                        │ volume gate, dbt tests
+                                        ▼
+                              ┌──────────────────┐
+                              │    Metabase      │
+                              └──────────────────┘
+```
+
+## The operator interface
+
+Three commands, and they must work from a clean clone:
+
+```bash title="Makefile (target behaviour)"
+make up        # start postgres, airflow, metabase; wait for health
+make seed      # generate data, create schemas, load raw
+make pipeline  # run the Airflow DAG (or dbt build + snapshot locally)
+make demo      # seed + pipeline + print dashboard URL
+```
+
+If any of these needs a manual step, it is not done. "Works after you run these four SQL files in this order" is a bug report against your own repo.
+
+## What a reviewer looks at, in order
+
+1. README — does it explain what this is in 30 seconds?
+2. The architecture diagram — does it match the code?
+3. `dbt build` output — do tests exist and pass?
+4. One model — is it readable, and are the decisions defensible?
+5. `docs/decisions.md` — is there evidence of judgement?
+6. The dashboard — does it answer an operational question?
+
+Optimise for that sequence. A beautiful dashboard with no tests reads as a tutorial project; a tidy repo with modest charts reads as engineering.
+
+## Acceptance test
+
+- [ ] `git clone && cp .env.example .env && make up && make seed && make pipeline` succeeds on a machine that is not yours
+- [ ] `make pipeline` twice produces identical row counts and checksums
+- [ ] `dbt build` passes from a clean schema (`--full-refresh`)
+- [ ] Airflow has a green run with six visible tasks
+- [ ] Removing a source file fails the DAG before `publish`
+- [ ] Dashboard loads and every tile has a plausible number
+- [ ] `docs/` contains model, decisions, runbook, quality contract
+
+## Key takeaways
+
+- Twelve functional requirements, four explicit non-goals, one architecture diagram.
+- Three commands from clone to dashboard; anything manual is unfinished.
+- Reviewers read README → diagram → tests → one model → decisions → dashboard.
+
+=== m13l2 | Milestones and rubric | 20
+
+## Six milestones
+
+Each milestone is a shippable increment with a checklist. Do not start the next one until the current one is committed.
+
+### M1 — Reproducible data (Week 4)
+- [ ] Generator with `--seed`, deterministic output, tests
+- [ ] `docs/decisions.md` records the seed and defect list
+- [ ] `data/raw` gitignored; generator committed
+
+### M2 — Raw layer (Week 6)
+- [ ] `raw.*` tables with metadata columns
+- [ ] Loader with transactional delete+insert, exit codes, logging
+- [ ] Manifest table with unique checksum
+- [ ] Idempotency checksum proof saved in `docs/idempotency.md`
+
+### M3 — Modelled warehouse (Week 8)
+- [ ] Four staging models with grain tests
+- [ ] `fct_exams` incremental, `dim_date`, `dim_room` (SCD2), `dim_protocol`
+- [ ] Four marts with documented definitions
+- [ ] `docs/data_model.md` matches the code
+
+### M4 — Orchestrated (Week 9)
+- [ ] `iodp_daily` DAG with dependencies, retries, failure callback
+- [ ] Backfill command documented
+- [ ] Runbook lists every task and its failure action
+
+### M5 — Trusted (Week 10–11)
+- [ ] Invariant tests, volume band, freshness gate
+- [ ] Quality contract in `docs/data_quality.md`
+- [ ] Dashboard with four tiles + freshness, verified against SQL
+
+### M6 — Shippable (Week 12)
+- [ ] CI green on PR and main
+- [ ] Dockerfile + tagged release
+- [ ] README passes the stranger test
+- [ ] Five-minute demo rehearsed
+
+## Rubric (100 points)
+
+| Area | Points | What earns full marks |
+| --- | --- | --- |
+| Data model | 20 | Grain stated for every table; star schema defended; SCD2 correct and tested |
+| Ingestion | 15 | Idempotent, transactional, metadata-rich; proof provided |
+| Transformations | 20 | Layered dbt project, readable SQL, sensible materialisations, macros where justified |
+| Orchestration | 15 | Clear DAG, retries and failure path, backfill documented, no logic in the DAG |
+| Quality | 15 | Grain/domain/invariant tests, volume + freshness gates, failure rows inspectable |
+| Presentation | 5 | Four decision-driving tiles, correct chart types, denominators shown |
+| Engineering hygiene | 10 | Git history, CI, secrets, docs, runbook, tagged release |
+
+Scoring yourself honestly matters more than the number. For each area you score below 70%, write one specific action. That list is your next two weeks.
+
+## The four questions a reviewer will ask
+
+1. **"What is the grain of `fct_exams`, and how do you enforce it?"**
+2. **"What happens if this task runs twice?"** (Answer with the checksum proof.)
+3. **"How would you know if yesterday's load was incomplete?"** (Volume band, freshness gate, runbook.)
+4. **"What would you change at 100× the data?"** (Incremental facts, partitioning, pre-computed dimension keys, warehouse-native `COPY`.)
+
+Rehearse these four answers out loud. They cover 80% of the technical conversation.
+
+## Common ways capstones fail
+
+| Failure | Symptom | Fix |
+| --- | --- | --- |
+| Scope creep | Five half-built pipelines | Finish one; write the others as "future work" |
+| No tests | Everything "works" | Add grain + volume tests; they are the cheapest credibility |
+| Manual steps | README has 12 commands | Makefile, health checks, one entry point |
+| Untested claims | "It's idempotent" | Checksum before/after, committed |
+| No docs | Reviewer cannot evaluate | One page per artefact, written while building |
+| Unfinished demo | Rambling walkthrough | Script it, time it, record it |
+
+## Key takeaways
+
+- Six milestones, each committed and provable.
+- The rubric is a self-assessment tool: find your weakest area and fix that next.
+- Four questions cover most of the technical conversation — rehearse them.
+- The failures are predictable: scope, tests, manual steps, evidence, docs, demo.
+
+=== m13l3 | Build walkthrough | 45
+
+## Ten working days, in order
+
+This is the fastest path that still produces something defensible. Times assume 2–3 focused hours per day plus weekend catch-up.
+
+### Day 1 — Skeleton and data
+```bash title="terminal"
+cp -r starter iodp && cd iodp   # or reuse your repo from Module 1
+make up
+make seed
+```
+
+**Blocker to expect:** Postgres port conflict. Change `"5432:5432"` to `"5433:5432"` and update `.env`.
+**Definition of done:** four files in `data/raw`, `raw.load_manifest` populated.
+
+### Day 2 — Staging
+Write the four staging models. Cast, trim, standardise status, `nullif` rooms, dedupe accessions.
+
+```bash title="terminal"
+cd dbt && uv run dbt build --select staging
+uv run dbt test --select staging
+```
+
+**Blocker:** `accepted_values` fails on `Completed`. That is the point — decide the mapping in SQL, not in the test.
+**Done when:** status has exactly five values and `stg_exams` is unique on accession.
+
+### Day 3 — Dimensions
+`dim_date` from `generate_series`, `dim_protocol` from distinct protocols, `dim_room` from staging (Type 1 first).
+
+```bash title="terminal"
+uv run dbt build --select dim_date dim_protocol dim_room
+```
+
+**Blocker:** `dim_date` row count off by one. `generate_series` is inclusive on both ends — decide your range and assert the count.
+**Done when:** 1,461 days for 2024–2027, one row per room, one per protocol.
+
+### Day 4 — Fact and marts
+Build `fct_exams` (full refresh first), then the four marts. Verify with the spot checks from Module 8.
+
+**Blocker:** `room_key` NULL for ~140 rows. Correct behaviour — those are the unassigned-room exams. Add `relationships` with `severity: warn` and document it.
+**Done when:** grain checks pass and utilisation is between 0 and 120.
+
+### Day 5 — Snapshot and history
+Add `dim_room_snapshot`, run `dbt snapshot`, rebuild `dim_room` from the snapshot with `valid_from`/`valid_to`.
+
+```sql title="psql"
+select room_code, count(*) filter (where is_current) as current_rows
+from marts.dim_room group by 1;
+```
+
+**Blocker:** two current rows. Usually the natural key is not unique in the source. Test it before snapshotting.
+**Done when:** exactly one current row per room and no overlapping intervals.
+
+### Day 6 — Incremental
+Convert `fct_exams` to incremental with a two-day lookback. Run twice, compare checksums.
+
+```bash title="terminal"
+uv run dbt run --select fct_exams
+uv run dbt run --select fct_exams
+```
+
+**Blocker:** duplicate rows because `unique_key` is missing or the filter is absent. Both are required.
+**Done when:** second run changes nothing, proven by checksum.
+
+### Day 7 — Orchestration
+Assemble `iodp_daily`: check → load → build → snapshot → gate → publish. Prove the failure path by removing a file.
+
+**Blocker:** dbt cannot find `profiles.yml` inside the container. Mount the `dbt/` directory and pass `--profiles-dir .`.
+**Done when:** green run in the UI and a red run that stops before publish.
+
+### Day 8 — Quality gates
+Add invariant tests, the volume band, and the freshness gate. Demonstrate each failing.
+
+**Blocker:** the volume-band test fails on historical anomalies. Filter to the last N days or mark it `severity: warn` — decide and document.
+**Done when:** you can show three different failures and their runbook entries.
+
+### Day 9 — Dashboard
+Metabase: connect read-only, build five tiles, add filters, verify one number per tile by hand.
+
+**Blocker:** Metabase cannot reach Postgres via `localhost`. Use the compose service name `postgres`.
+**Done when:** the dashboard loads, filters work, and the freshness tile is accurate.
+
+### Day 10 — Ship
+CI workflow, Dockerfile, README, tagged release, five-minute demo recorded.
+
+**Blocker:** CI passes locally but fails on the runner because `psql` seed files were not run in order. Make the workflow explicit step by step.
+**Done when:** Actions is green and a fresh clone works.
+
+## A realistic schedule if you have less time
+
+| Days | Do this | Skip |
+| --- | --- | --- |
+| 5 | M1, M2, M3, minimal README | Snapshot, incremental, CI |
+| 8 | + M4, M5 with one mart per question | Docker image, SCD2 |
+| 10 | Full scope | Cloud stretch goals |
+
+A smaller, finished project is always stronger than a larger, half-working one. Graders and hiring managers both reward completion.
+
+## Where people get stuck, and the actual fix
+
+| Stuck on | Real cause | Fix |
+| --- | --- | --- |
+| Empty mart | Inner join to `dim_date` dropped unmatched days | Use `left join` or a spine + `coalesce` |
+| dbt "relation does not exist" | Model built into a different schema | Check `+schema`, `dbt ls`, and the target |
+| Airflow import error | Python syntax error or missing dependency in the image | `docker compose exec airflow-scheduler airflow dags list-import-errors` |
+| Loader duplicates | `delete` outside the transaction, or keyed on file name | Key on `_file_checksum`, keep it inside `with conn.transaction()` |
+| Dashboard shows 0 | Metabase pointed at `public` or the wrong target schema | Check the database connection's schema filter |
+| Tests pass but numbers wrong | Tests check structure, not semantics | Add volume band + one hand-verified metric |
+
+## Key takeaways
+
+- Ten days is achievable at 2–3 focused hours per day.
+- Every day has one predictable blocker; knowing it in advance saves an evening.
+- Cut scope, not evidence: keep the checksum proof, grain tests and runbook.
+- Finish and ship; a complete small project beats an ambitious unfinished one.
+
+=== m13l4 | Demo, README, portfolio | 25
+
+## The five-minute demo
+
+Record it. A link beats a live demo that breaks, and it forces you to rehearse.
+
+| Time | Content |
+| --- | --- |
+| 0:00–0:40 | The problem: an MRI department cannot see where scanner hours go. Four questions. |
+| 0:40–1:30 | Architecture, pointing at the diagram: sources → raw → dbt → marts → dashboard, orchestrated by Airflow. |
+| 1:30–2:30 | `make pipeline` running, then the Airflow graph: six tasks, green, retries configured. |
+| 2:30–3:30 | One model explained: `fct_exams` grain, the dedupe rule, the incremental filter and why the lookback exists. |
+| 3:30–4:10 | A failure story: "half a file arrived, the volume gate blocked publication, the dashboard kept yesterday's numbers." |
+| 4:10–5:00 | The dashboard: four decisions, and one thing you would improve. |
+
+The failure story is the most valuable ninety seconds. Anyone can show a green pipeline; only someone who has operated one can describe a failure and its guard.
+
+## README final checklist
+
+- [ ] One-sentence description at the top
+- [ ] Architecture diagram
+- [ ] Stack list with versions
+- [ ] Quick start that works from a clean clone
+- [ ] Data model with grains and a link to `docs/data_model.md`
+- [ ] What is tested and what fails closed
+- [ ] Three design decisions with rationale
+- [ ] Explicit limitations
+- [ ] "All data is synthetic" statement
+- [ ] Screenshot of the dashboard
+- [ ] Link to the demo video
+- [ ] Licence (MIT is fine)
+
+## Repository polish
+
+```bash title="terminal"
+git log --oneline | head -20      # meaningful messages?
+git tag -l                        # a release tag?
+```
+
+- **Pin the repo** on your GitHub profile.
+- Add topics: `data-engineering`, `dbt`, `airflow`, `postgres`, `analytics-engineering`.
+- Delete dead branches; keep the history readable.
+- Add a `docs/` screenshot with a real, plausible number — never a chart of zeros.
+- If the repo is public, double-check for secrets and any real hospital identifiers.
+
+## Résumé translation
+
+Weak:
+
+> MRI Technologist with 6 years of experience. Familiar with SQL and Python. Interested in data engineering.
+
+Strong:
+
+> Built an end-to-end imaging operations data platform (Python, PostgreSQL, dbt, Airflow, Metabase) modelling 240k synthetic exam records: idempotent ingestion with checksum-verified reruns, 41 automated data tests, and a daily orchestrated pipeline with volume and freshness gates.
+>
+> MRI Technologist (6 years) — deep domain knowledge of imaging workflows, protocol duration, and scheduling constraints; designed the operational metrics (utilisation, p90 turnaround, no-show rate) used in the platform above.
+
+Two moves: quantify the engineering work, and reframe clinical experience as domain knowledge that shaped the design. That second paragraph is what makes you different from a bootcamp graduate with the same tool list.
+
+## The narrative, in three sentences
+
+Practise this until it is natural:
+
+> "I spent six years as an MRI technologist, which meant living inside the data-generating process — schedules, protocols, delays, no-shows. I kept hitting the limit of what I could fix with clinical process, so I learned to build the systems that make the data usable: SQL modelling, Python ingestion, dbt, Airflow, dashboards. Now I want to do that for a health system, where knowing what the numbers mean is half the job."
+
+That is honest, specific and positions the transition as deliberate rather than escape.
+
+## Where these roles live
+
+| Title | Typical employer | Why it fits you |
+| --- | --- | --- |
+| Data Engineer (Healthcare) | Health system, payer, HIE | Domain + pipeline skills |
+| Analytics Engineer | Health-tech startup, vendor | dbt-heavy, metric definitions |
+| Clinical/Imaging Informatics Engineer | Hospital IT, radiology department | Clinical credibility is required |
+| Data Platform Engineer | Any mid-size company | Infrastructure-leaning, learn on the job |
+| BI Developer / Data Analyst (senior) | Hospital analytics team | Fastest entry, then grow into engineering |
+
+The imaging informatics route is the least competitive entry point and uses your existing credibility. The analytics engineer route is the fastest to modern-tool fluency. Apply to both.
+
+## Key takeaways
+
+- Record a five-minute demo with a failure story; it is the highest-value artefact.
+- README: description, diagram, quick start, model, tests, decisions, limitations.
+- Rewrite résumé bullets around scope, tools, evidence and outcome.
+- Your clinical background is the differentiator — lead with the domain, then the stack.
+

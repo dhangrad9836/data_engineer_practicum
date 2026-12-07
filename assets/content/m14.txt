@@ -1,0 +1,301 @@
+=== m14l1 | Translating an MRI career | 22
+
+## What you already have
+
+Most career-changers undervalue their domain and overvalue tool lists. Do the opposite.
+
+| Clinical experience | Engineering skill it maps to |
+| --- | --- |
+| Protocol selection per body part and indication | Domain modelling: choosing dimensions and grains that reflect real processes |
+| Managing a scanner schedule with 30-minute slots | Capacity modelling, demand vs supply, utilisation metrics |
+| Explaining delays to a radiologist and a patient | Stakeholder communication, defining metrics people argue about |
+| Following safety checklists before every scan | Operational discipline: pre-flight checks, fail-closed pipelines |
+| Recognising a bad image and knowing why | Data-quality instincts: spotting impossible values before they ship |
+| Working under HIPAA every day | Security and privacy as a default, not an afterthought |
+| Coordinating with IT when the RIS goes down | Incident response, runbooks, escalation |
+| Training new technologists | Documentation and knowledge transfer — the thing most engineers are worst at |
+
+That last row is not filler. A junior engineer who writes a runbook someone else can follow is rarer than one who can write a window function.
+
+## What you genuinely lack, and how to close it
+
+Be honest about the gaps; interviews will find them anyway.
+
+| Gap | Why it matters | How to close it |
+| --- | --- | --- |
+| Software engineering habits (Git, tests, review) | Everything in production depends on them | Modules 1, 4, 12 — plus working in a repo daily |
+| Distributed-systems intuition | Scaling questions in interviews | Read one chapter of a data-intensive systems book; you do not need a CS degree |
+| Cloud hands-on | Most jobs run in one | Free tier: land one file in S3/GCS, query it, write the steps down |
+| On-call experience | Operated systems, not just built ones | Your capstone's runbook and failure rehearsals are the proxy |
+| Formal CS vocabulary | Interviews use it as shorthand | The glossary in this app, used actively |
+
+The gap that matters most and is easiest to close is **evidence of shipping**. One finished, tested, documented project closes more of it than three courses.
+
+## Résumé structure that works for a transition
+
+```
+NAME — Data Engineer
+City · email · github.com/you · linkedin.com/in/you
+
+SUMMARY (3 lines)
+Data engineer with six years of clinical healthcare experience, building
+batch data platforms with Python, SQL, dbt and Airflow. Focused on
+healthcare operations analytics.
+
+PROJECTS
+IODP — Imaging Operations Data Platform        github.com/you/iodp
+- Built an end-to-end pipeline (Python, PostgreSQL, dbt, Airflow, Metabase)
+  modelling 240k synthetic exam records across 3 scanners and 8 protocols.
+- Implemented idempotent ingestion (transactional COPY + checksum manifest),
+  verified by byte-level rerun comparison.
+- Wrote 40+ data tests (grain, domain, referential, volume) and a fail-closed
+  quality gate that blocks publication on anomalous loads.
+- Orchestrated a daily DAG with retries, timeouts and failure alerting;
+  documented runbook cut mean-time-to-diagnose to under 10 minutes.
+
+EXPERIENCE
+MRI Technologist — <Hospital>, 2019–2026
+- Performed 6,000+ MRI exams across 3 scanner platforms; owned protocol
+  optimisation for neuro and spine.
+- Rebuilt the daily schedule template using observed p90 protocol durations,
+  reducing average patient wait by 18 minutes.
+- Trained 9 technologists; authored the department's scanner-change SOP.
+
+SKILLS
+SQL (PostgreSQL, window functions, modelling) · Python (pandas, pytest, uv)
+dbt · Airflow · Docker · Git/GitHub Actions · Metabase · dimensional modelling
+```
+
+Two things to notice: the project section is above experience (for a transition, your project *is* your experience), and the clinical bullets describe outcomes rather than duties.
+
+## GitHub as a portfolio, not a scratchpad
+
+| Do | Don't |
+| --- | --- |
+| 2–4 repos with READMEs, tests, CI badges | 40 tutorial forks |
+| Pin the capstone | Pin a `hello-world` |
+| Meaningful commit messages | "update", "fix", "asdf" |
+| Tagged release | A repo abandoned mid-build |
+| Explicit "synthetic data only" | Any real hospital screenshot |
+
+A reviewer spends about ninety seconds on your profile. Two tidy repos with architecture diagrams beat twenty half-finished exercises.
+
+## How to talk about the transition
+
+Three framings, all true; pick per audience:
+
+1. **For a health system:** "I understand the data because I generated it for six years. I know why a no-show rate matters and which room causes the backlog."
+2. **For a health-tech vendor:** "I can talk to your clinical customers as a peer and build the pipeline they need. That combination is expensive to hire separately."
+3. **For a general tech company:** "I moved from an operational role into engineering deliberately; I shipped a production-shaped platform on my own time. Here it is."
+
+What not to say: "I wanted out of healthcare", "I'm a beginner", "I only know the basics". Interviewers believe what you say about yourself.
+
+## Key takeaways
+
+- Map clinical skills to engineering competencies explicitly, in writing.
+- Be honest about gaps; close them with evidence, not courses.
+- Put projects above experience on a transition résumé, with numbers.
+- Curate GitHub; two excellent repos beat many experiments.
+
+=== m14l2 | The 30-60-90 job plan | 20
+
+## The shape of the search
+
+Thirty days to be credible, sixty to be visible, ninety to be hired. It is a campaign with a weekly rhythm, not a burst of applications.
+
+| Phase | Focus | Weekly commitment |
+| --- | --- | --- |
+| Days 1–30 | Finish capstone M1–M4, rewrite résumé, pick 25 target employers | 10 hrs |
+| Days 31–60 | Ship M5–M6, apply to 8 roles/week, 2 mock interviews/week | 12 hrs |
+| Days 61–90 | Interviews, iterate on feedback, widen to adjacent titles | 12 hrs |
+
+## Weekly operating rhythm
+
+```markdown title="job-search.md"
+## Week of 2026-12-07
+- [ ] 8 targeted applications (tracked below)
+- [ ] 2 mock interviews (1 technical, 1 behavioural)
+- [ ] 1 capstone improvement (pick from the gap list)
+- [ ] 2 networking messages
+- [ ] Review: what got replies? What did not?
+```
+
+Fixed blocks beat motivation. Put them in a calendar: Tuesday evening applications, Thursday mock interview, Saturday capstone.
+
+## Building the target list
+
+Aim for 40–60 employers, in four tiers:
+
+1. **Hospitals and health systems** (imaging informatics, clinical analytics) — your domain is required, competition is lower.
+2. **Health-tech vendors** (RIS/PACS, scheduling, population health) — they hire analytics engineers who speak clinical.
+3. **Payers and HIEs** — data-heavy, regulated, value domain knowledge.
+4. **General companies** with data teams — broader market, higher competition, good for practice.
+
+For each: note the stack, the team size, a person to contact, and the date applied. A spreadsheet is enough.
+
+## Applications that get read
+
+- **Match the top five keywords** in the posting (dbt, Airflow, SQL, Python, warehouse) — but only claim what you can defend.
+- **One tailored paragraph** in the cover note: why this employer, referencing something specific.
+- **Link the capstone** in the first two lines.
+- **Keep the résumé to one page** until you have eight years of experience.
+
+Volume without targeting produces silence. Eight well-fitted applications a week beat eighty generic ones.
+
+## Networking without cringe
+
+The message that works is short, specific, and asks for information rather than a job:
+
+> "Hi [name] — I'm an MRI technologist moving into data engineering. I built a dbt + Airflow pipeline for imaging operations data (github.com/you/iodp). I saw your team uses dbt for clinical analytics. Would you be open to 15 minutes on what your team actually works on? No job ask — I'm trying to understand the landscape."
+
+Response rates are far higher than applications, and half of conversations lead to a referral eventually. Send two per week; track them.
+
+## Interview preparation loop
+
+For each interview stage:
+
+1. Research the company's data stack from the posting and any public engineering blog.
+2. Rehearse the four capstone questions from Module 13 aloud.
+3. Prepare two STAR stories: one failure, one conflict, one thing you improved. (Yes, three. They will ask for all three.)
+4. Write down every question you could not answer, and answer it the next day.
+
+Mock interviews matter more than more studying. Record yourself; you will hear the rambling immediately.
+
+## Handling rejection and silence
+
+- A non-response is information about the market, not about you.
+- After ten applications with no callbacks, the problem is the résumé or the targeting.
+- After callbacks but no offers, the problem is interview delivery — get a mock interview.
+- Keep a "what I improved" log. It is easy to feel stuck when you cannot see progress.
+
+## Salary and level
+
+You are targeting entry to mid-level. Ask for a range in the first screen, compare against public data for your city, and do not accept a number before you know the scope. Your clinical background can justify the upper end of entry-level.
+
+For healthcare-specific roles, ask about the on-call model and the PHI handling policy — those questions signal seniority.
+
+## Ninety-day checkpoint
+
+If you are not getting interviews after sixty days of consistent effort, change one variable: widen titles (BI Developer, Analytics Engineer, ETL Developer, Data Analyst), lower the seniority bar, or move geography/remote scope. Do not simply apply harder to the same list.
+
+## Key takeaways
+
+- 30/60/90 with a fixed weekly rhythm, not bursts.
+- Target four tiers, with healthcare first — your domain is the differentiator.
+- Eight tailored applications a week plus two networking messages.
+- Mock interviews and feedback loops beat more studying.
+- If the funnel stalls, change one variable and measure.
+
+=== m14l3 | Interview bank: 24 questions | 40
+
+## How to use this
+
+Answer each one out loud, in under two minutes, using your own project as the example. Then compare against the sketch. The sketches are what a strong candidate covers — not a script to memorise.
+
+## SQL and modelling
+
+**1. Walk me through your data model.**
+Grain first (`fct_exams`: one row per accession), then dimensions (date, room, protocol), then the marts and why each exists. Mention SCD2 on room and one exclusions decision.
+
+**2. What is the grain of your fact table, and how do you enforce it?**
+State it in one sentence, then point at the `unique` test on `accession_id` and the dedupe rule in staging (newest `_loaded_at`).
+
+**3. How do you handle duplicate records?**
+Dedupe in staging with `row_number()` over the natural key; preserve raw; count duplicates as a monitored metric; use `unique_key` on incremental models.
+
+**4. Difference between `WHERE` and `HAVING`?**
+`WHERE` filters rows before grouping; `HAVING` filters groups after aggregation. Also mention `FILTER` for conditional aggregates.
+
+**5. Explain window functions with an example.**
+`lag(scan_end) over (partition by room order by scan_start)` to compute idle gaps; keep rows, unlike aggregates; window results cannot be filtered in `WHERE`.
+
+**6. Why can a `LEFT JOIN` return more rows than the left table?**
+Fan-out from a non-unique right side. Verify with `count` vs `count(distinct key)`, use `validate='many_to_one'` in pandas, or pre-aggregate.
+
+**7. How would you find the top 3 longest exams per room?**
+`row_number()` in a CTE, filter `rn <= 3` outside. Mention `RANK` for ties.
+
+**8. Star schema vs snowflake — which and why?**
+Star: denormalised dimensions, simpler queries, fewer joins, better for BI. Snowflake: normalised, less redundancy, more joins. Choose star unless a dimension is genuinely large and shared.
+
+## Python and pipelines
+
+**9. How do you make a pipeline idempotent?**
+Transactional delete+insert of a partition, or upsert on a natural key; checksum manifest with a unique constraint; prove it by rerunning and comparing checksums.
+
+**10. How do you handle a failing API?**
+Timeouts, retry only 429/5xx, exponential backoff with jitter, honour `Retry-After`, pagination guard, land each page before transforming.
+
+**11. How do you avoid loading a 5 GB CSV into memory?**
+Chunked reads, `COPY` streaming, Parquet conversion, or push the work into the database. Mention measuring before optimising.
+
+**12. What do you test in Python code?**
+Pure functions (parsing, checksum, transformations), the loader against a test database, the client with mocked HTTP. Use pytest fixtures and a temp directory.
+
+**13. How do you handle schema changes in a source?**
+Detect and fail loudly, or `on_schema_change='sync_all_columns'` with a review; add `accepted_values` and `not_null` at the boundary; version the contract.
+
+## Orchestration and operations
+
+**14. What does Airflow actually do?**
+Schedules DAGs, evaluates dependencies, retries tasks, stores run history in the metadata DB. It is not a processing engine. Name scheduler/executor/metadata DB.
+
+**15. How do you backfill a month after a bug fix?**
+Idempotent tasks, `catchup` or `dags backfill --reset-dagruns`, `max_active_runs=1`, verify counts after, communicate before publishing.
+
+**16. A task fails at 05:00. Walk me through your response.**
+Read the log, identify the task and interval, check whether it is transient (retry) or permanent (fix), consult the runbook, rerun the single task with `tasks test`, backfill if data was affected, confirm the dashboard recovered, write three lines in the incident log.
+
+**17. How do you stop a retry from duplicating data?**
+Idempotent task design: replace the partition in one transaction, or merge on a key. Retries are inevitable, so tasks must tolerate them.
+
+**18. What is an SLA for data, and how do you enforce it?**
+Freshness promise ("marts under 6h old by 07:00"), enforced by `source freshness` plus a gate in the DAG that fails closed before publish.
+
+## Quality, security, scale
+
+**19. How do you ensure data quality?**
+Layered: schema/domain tests at staging, referential and invariant tests at marts, volume and freshness gates in the orchestrator, failing rows stored for diagnosis, publication blocked on failure.
+
+**20. How would you handle PHI in a pipeline?**
+Minimum necessary: avoid identifiers, hash or drop at ingestion, separate roles, secrets in a manager, no PHI in logs or screenshots, know the BAA boundary.
+
+**21. What changes at 100× the data?**
+Partition raw by date, incremental facts with a merge, pre-compute dimension keys, move transformations into the warehouse, columnar storage, and cost-aware query design.
+
+**22. How do you monitor a pipeline?**
+Run duration trend, retry rate, row counts per run, freshness, test failures, and one business-level assertion (utilisation within bounds). Alerts with owners and actions.
+
+## Behavioural
+
+**23. Tell me about a data problem you found and fixed.**
+STAR, with real numbers: duplicate accessions inflating counts 4%, traced to a rescheduled export, fixed by dedupe in staging, added a test, added a volume check. Say what you would have caught sooner.
+
+**24. Why should we hire you over someone with more engineering experience?**
+"Because I have spent six years inside the process your data describes. I know why scan durations vary by protocol and why a no-show metric needs a denominator. I have also shipped a tested, orchestrated platform on my own — here it is. You would get someone who asks better questions about the data on day one."
+
+## Questions to ask them
+
+- What does the on-call rotation look like for data pipelines?
+- How are metric definitions decided, and who owns them?
+- What is the biggest data-quality incident the team has had?
+- Which parts of the stack are you planning to change in the next year?
+- How does the team handle PHI in development environments?
+
+Asking about incidents and PHI signals that you have thought about operations and compliance — which is exactly the impression you want to leave.
+
+## Final checklist before an interview
+
+- [ ] Capstone repo link ready, README polished
+- [ ] Four architecture answers rehearsed aloud
+- [ ] Three STAR stories written down
+- [ ] Two questions for them prepared
+- [ ] Logged in and tested the video call setup
+- [ ] Notebook and pen ready for questions you cannot answer
+
+## Key takeaways
+
+- Two minutes per answer, always anchored in your own project.
+- Numbers make answers credible: counts, percentages, timings.
+- Have a failure story ready; it is the strongest evidence of competence.
+- Your closing question should show you think about operations and compliance.

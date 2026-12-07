@@ -1,0 +1,580 @@
+=== m03l1 | Window functions that matter | 28
+
+## The idea
+
+An aggregate collapses rows. A window function computes across related rows **while keeping every row**. That single property is what makes running totals, rankings, comparisons to the previous row, and percentiles possible in one pass.
+
+```sql title="syntax"
+function_name(args) OVER (
+  PARTITION BY ...   -- reset the calculation per group (optional)
+  ORDER BY ...       -- order within the group (needed for ranking and frames)
+  frame_clause       -- which rows count (rows between ...)
+)
+```
+
+If you remember nothing else: `PARTITION BY` groups, `ORDER BY` sequences, and the frame decides the window of rows.
+
+## Ranking: which ones matter
+
+```sql title="psql"
+select room,
+       accession_id,
+       extract(epoch from (scan_end - scan_start)) / 60 as minutes,
+       row_number() over (partition by room order by scan_end - scan_start desc) as rn,
+       rank()       over (partition by room order by scan_end - scan_start desc) as rnk,
+       ntile(4)     over (partition by room order by scan_end - scan_start desc) as quartile
+from raw.exams
+where status = 'completed';
+```
+
+| Function | Ties | Gaps |
+| --- | --- | --- |
+| `row_number()` | Arbitrary, always unique | None |
+| `rank()` | Same rank for ties | Yes (1,1,3) |
+| `dense_rank()` | Same rank for ties | No (1,1,2) |
+| `ntile(n)` | Splits into n roughly equal buckets | n/a |
+
+Practical use: "each room's three longest exams" is `row_number() = 3` in a subquery — you cannot filter on a window function in `WHERE` because windows are evaluated after `WHERE`.
+
+```sql title="psql"
+select * from (
+  select room, accession_id,
+         extract(epoch from (scan_end - scan_start)) / 60 as minutes,
+         row_number() over (partition by room order by scan_end - scan_start desc) as rn
+  from raw.exams where status = 'completed'
+) t
+where rn <= 3
+order by room, rn;
+```
+
+## Lag and lead: comparing to the neighbours
+
+This is how you compute idle gaps between exams in the same room — the metric that reveals lost scanner time.
+
+```sql title="psql"
+select room,
+       accession_id,
+       scan_start,
+       lag(scan_end) over (partition by room order by scan_start) as previous_end,
+       scan_start - lag(scan_end) over (partition by room order by scan_start) as gap
+from raw.exams
+where status = 'completed';
+```
+
+Then turn gaps into a utilisation story:
+
+```sql title="psql"
+with with_gaps as (
+  select room, scan_start,
+         scan_start - lag(scan_end) over (partition by room order by scan_start) as gap
+  from raw.exams
+  where status = 'completed'
+)
+select room,
+       count(*)                                        as exams,
+       round(avg(extract(epoch from gap) / 60)::numeric, 1) as avg_gap_min,
+       round(sum(greatest(extract(epoch from gap) / 60, 0))::numeric, 0) as total_gap_min
+from with_gaps
+where gap is not null
+group by room
+order by total_gap_min desc;
+```
+
+`lag` returns NULL for the first row in each partition — which is why the `where gap is not null` is there, and why you should always think about the first row.
+
+## Running totals and frames
+
+```sql title="psql"
+select date_trunc('day', scan_start)::date as day,
+       count(*) as exams,
+       sum(count(*)) over (order by date_trunc('day', scan_start)::date) as running_total
+from raw.exams
+where status = 'completed'
+group by 1
+order by 1;
+```
+
+With `ORDER BY` and no frame clause, the default frame is *from the start of the partition to the current row's last peer* — which is what you want for a running total. When you need something else, be explicit:
+
+```sql title="psql"
+-- 7-day rolling average of daily volume
+with daily as (
+  select date_trunc('day', scan_start)::date as day, count(*) as exams
+  from raw.exams where status = 'completed'
+  group by 1
+)
+select day,
+       exams,
+       round(avg(exams) over (
+         order by day
+         rows between 6 preceding and current row
+       )::numeric, 1) as rolling_7d
+from daily
+order by day;
+```
+
+`ROWS` counts physical rows; `RANGE` counts value ranges. For a daily series with a missing day, `ROWS` quietly averages 6 days while `RANGE` with an interval would respect the calendar. If your series can have gaps, build a date spine first (next lesson).
+
+## Percentiles: the operational truth
+
+Averages hide the problem. A department with a 28-minute average can still have 12% of exams over an hour, and that tail is what backs up the schedule.
+
+```sql title="psql"
+select protocol,
+       count(*) as exams,
+       round(percentile_cont(0.5) within group (order by extract(epoch from (scan_end - scan_start)) / 60)::numeric, 1) as p50_min,
+       round(percentile_cont(0.9) within group (order by extract(epoch from (scan_end - scan_start)) / 60)::numeric, 1) as p90_min,
+       round(max(extract(epoch from (scan_end - scan_start)) / 60)::numeric, 1) as max_min
+from raw.exams
+where status = 'completed'
+group by protocol
+having count(*) > 20
+order by p90_min desc;
+```
+
+`percentile_cont` interpolates; `percentile_disc` returns an actual observed value. And note this is an **ordered-set aggregate**, not a window function — it collapses rows, which is what you want per protocol.
+
+For "the p90 within each room, keeping rows", use the window form: `percentile_cont(0.9) within group (order by x) over (partition by room)`. Both exist; pick by whether you need one row per group or per input row.
+
+## First and last value
+
+```sql title="psql"
+select distinct on (room) room,
+       first_value(accession_id) over (partition by room order by scheduled_start) as first_exam,
+       last_value(accession_id)  over (partition by room order by scheduled_start
+                                       rows between unbounded preceding and unbounded following) as last_exam
+from raw.exams;
+```
+
+`last_value` needs the frame clause or it returns the current row — a trap worth remembering once.
+
+## Key takeaways
+
+- Windows keep rows; aggregates collapse them.
+- You cannot filter a window result in `WHERE`; wrap it in a subquery or CTE.
+- `lag/lead` turn event tables into gap and interval analysis.
+- Percentiles belong in operational metrics; averages hide the tail.
+- Frames default to "up to the current row" when ordered — be explicit when it matters.
+
+=== m03l2 | Dates, intervals, and time zones | 22
+
+## Types
+
+| Type | Meaning | Use for |
+| --- | --- | --- |
+| `date` | Calendar day, no time | Reporting days, date dimensions |
+| `timestamp` | Date and time, no zone | Local wall-clock facts where zone is implicit (rare) |
+| `timestamptz` | Instant in time, stored as UTC | Everything operational |
+| `interval` | A duration | Differences, arithmetic |
+| `time` | Time of day | Shift start/end times |
+
+Rule for this course and your career: **store instants in `timestamptz`, convert for display only.** A `timestamp` column that "means Eastern time" will eventually be read by someone in another zone and produce a two-hour-wrong dashboard.
+
+## Truncation and extraction
+
+```sql title="psql"
+select date_trunc('day',   scheduled_start) as day,
+       date_trunc('week',  scheduled_start) as week_start,   -- Monday
+       date_trunc('month', scheduled_start) as month,
+       extract(dow  from scheduled_start)   as day_of_week,  -- 0 = Sunday
+       extract(hour from scheduled_start)   as hour_of_day,
+       to_char(scheduled_start, 'YYYY-MM-DD HH24:MI') as pretty
+from raw.exams
+limit 5;
+```
+
+`date_trunc('week')` returns Monday in Postgres. Do not assume that in every database — BigQuery's `WEEK(MONDAY)` is explicit for a reason.
+
+## Arithmetic
+
+```sql title="psql"
+select now() - interval '7 days'                      as a_week_ago,
+       date '2026-12-31' - date '2026-12-01'          as days_between,
+       timestamptz '2026-03-08 01:30-05' + interval '2 hours' as across_dst,
+       extract(epoch from (scan_end - scan_start)) / 60 as minutes
+from raw.exams limit 1;
+```
+
+`date - date` yields an integer number of days. `timestamptz - timestamptz` yields an interval, and `extract(epoch from interval)` gives seconds — the portable way to get a number you can average and round.
+
+Do not write `(scan_end - scan_start)::int`. An interval cast to integer can give surprising results (it uses a different conversion); always go through `extract(epoch …)`.
+
+## Time zones: the two operations
+
+```sql title="psql"
+-- show local time for a US Eastern department (handles DST)
+select scheduled_start,
+       scheduled_start at time zone 'America/New_York' as local_time
+from raw.exams
+limit 5;
+
+-- interpret a naive local timestamp as Eastern, producing a timestamptz
+select timestamp '2026-07-01 07:00:00' at time zone 'America/New_York' as utc_instant;
+```
+
+Use IANA zone names (`America/New_York`), never abbreviations like `EST`: abbreviations ignore daylight saving, so half your year is an hour off.
+
+The classic healthcare bug: an export contains `2026-11-01 01:30:00` twice because of the DST fallback. If the file lacks a zone, those rows are ambiguous. Your loader must record the source zone explicitly (or be told it) and document the assumption. "We assumed America/New_York" in the README is engineering. Silence is a future incident.
+
+## Day boundaries matter for metrics
+
+```sql title="psql"
+-- WRONG for an operational daily report: uses UTC days
+select date_trunc('day', scan_start)::date, count(*) from raw.exams group by 1;
+
+-- RIGHT: group by the department's local day
+select (scan_start at time zone 'America/New_York')::date as local_day, count(*)
+from raw.exams
+group by 1
+order by 1;
+```
+
+An exam at 21:30 Eastern is 02:30 the next day UTC. Grouping in UTC silently moves evening exams into tomorrow, which changes every daily total and every Monday-morning report.
+
+## A date spine
+
+Any time series chart should be built against a complete calendar, so zero-activity days appear as zero instead of vanishing.
+
+```sql title="psql"
+with days as (
+  select generate_series(date '2026-01-01', date '2026-12-31', interval '1 day')::date as day
+),
+daily as (
+  select (scan_start at time zone 'America/New_York')::date as day, count(*) as exams
+  from raw.exams where status = 'completed'
+  group by 1
+)
+select d.day, coalesce(x.exams, 0) as exams
+from days d
+left join daily x using (day)
+order by d.day;
+```
+
+For production, persist this as `dim_date` — a real table with day, week, month, quarter, year, is_weekend, is_holiday. Every mart then joins to it, and every chart has a complete axis. You build it in dbt in Module 7.
+
+## Useful idioms
+
+```sql title="psql"
+-- yesterday, local time
+where scan_start >= (current_date - 1) at time zone 'America/New_York'
+  and scan_start <  current_date       at time zone 'America/New_York'
+
+-- first day of the month containing a timestamp
+date_trunc('month', scheduled_start)::date
+
+-- business days only
+where extract(isodow from d.day) < 6
+
+-- hours between two timestamps, rounded
+round(extract(epoch from (scan_end - scan_start)) / 3600.0, 2)
+```
+
+## Key takeaways
+
+- `timestamptz` for instants, converted for display; never store "local time" silently.
+- Use `extract(epoch …)` to convert intervals to numbers.
+- IANA zone names, not `EST`/`EDT`.
+- Aggregate on the department's local day, or your daily numbers are wrong.
+- Build a date spine (or `dim_date`) so zero days exist in your data.
+
+=== m03l3 | Conditional aggregation and pivots | 24
+
+## One query, many metrics
+
+Conditional aggregation computes several filtered measures in a single pass, which is faster and clearer than self-joining the same table five times.
+
+```sql title="psql"
+select room,
+       count(*)                                             as scheduled,
+       count(*) filter (where status = 'completed')          as completed,
+       count(*) filter (where status = 'cancelled')          as cancelled,
+       count(*) filter (where status = 'no_show')            as no_show,
+       round(100.0 * count(*) filter (where status = 'completed') / count(*), 1) as completion_pct,
+       count(*) filter (where contrast)                      as with_contrast
+from raw.exams
+where scheduled_start >= date '2026-01-01'
+group by room
+order by scheduled desc;
+```
+
+The `CASE` equivalent works on any engine:
+
+```sql title="psql"
+select room,
+       sum(case when status = 'completed' then 1 else 0 end) as completed
+from raw.exams
+group by room;
+```
+
+`FILTER` is standard SQL and Postgres supports it; `CASE` is more portable and works inside `sum` for non-count measures.
+
+## Pivot: rows to columns
+
+SQL has no universal `PIVOT` in Postgres. You build it with conditional aggregation:
+
+```sql title="psql"
+select technologist_id,
+       count(*) filter (where extract(isodow from scheduled_start) = 1) as mon,
+       count(*) filter (where extract(isodow from scheduled_start) = 2) as tue,
+       count(*) filter (where extract(isodow from scheduled_start) = 3) as wed,
+       count(*) filter (where extract(isodow from scheduled_start) = 4) as thu,
+       count(*) filter (where extract(isodow from scheduled_start) = 5) as fri
+from raw.exams
+where status = 'completed'
+group by technologist_id
+order by technologist_id;
+```
+
+Trade-off to know: a hard-coded pivot only shows the columns you wrote. New body parts or rooms will not appear. For BI consumption, prefer **long format** (one row per group per category) and let the tool pivot. Pivot in SQL only when the column set is genuinely fixed, like weekdays.
+
+## Long versus wide
+
+```sql title="psql"
+-- long: one row per room per status
+select room, status, count(*) as exams
+from raw.exams
+group by room, status
+order by room, status;
+```
+
+| Shape | Good for | Bad for |
+| --- | --- | --- |
+| Long | BI tools, charts, adding new categories | Reading a summary at a glance |
+| Wide | Exec summaries, fixed categories | New categories, unpivoting later |
+
+## Ratios: the division traps
+
+```sql title="psql"
+-- integer division: 3/4 = 0
+select 3/4;
+
+-- correct ratio
+select round(100.0 * 3 / 4, 2);          -- 75.00
+
+-- safe ratio when the denominator can be zero
+select coalesce(round(100.0 * sum(completed) / nullif(sum(total), 0), 2), 0)
+from (select room,
+             count(*) filter (where status='completed') as completed,
+             count(*) as total
+      from raw.exams group by room) t;
+```
+
+`nullif(x, 0)` turns a zero denominator into NULL, which yields NULL instead of a division-by-zero error; `coalesce` then chooses what to display. Learn this pair — every percentage metric in your marts needs it.
+
+## Buckets: making histograms in SQL
+
+```sql title="psql"
+select width_bucket(extract(epoch from (scan_end - scan_start)) / 60, 0, 120, 12) as bucket,
+       count(*) as exams
+from raw.exams
+where status = 'completed'
+group by 1
+order by 1;
+```
+
+`width_bucket(value, low, high, count)` returns the bucket index. Multiply by the bucket width to label the range:
+
+```sql title="psql"
+select (width_bucket(mins, 0, 120, 12) - 1) * 10 || '–' ||
+       (width_bucket(mins, 0, 120, 12)) * 10 || ' min' as bucket,
+       count(*)
+from (
+  select extract(epoch from (scan_end - scan_start)) / 60 as mins
+  from raw.exams where status = 'completed'
+) t
+group by 1
+order by min(mins);
+```
+
+This is how you show a duration distribution without a BI tool.
+
+## A funnel in one query
+
+Operational funnels appear constantly: scheduled → started → completed.
+
+```sql title="psql"
+select count(*)                                        as scheduled,
+       count(*) filter (where scan_start is not null)   as started,
+       count(*) filter (where status = 'completed')     as completed,
+       round(100.0 * count(*) filter (where status = 'completed') / count(*), 1) as completion_pct
+from raw.exams
+where scheduled_start >= date '2026-01-01';
+```
+
+## Key takeaways
+
+- `FILTER (WHERE …)` gives many metrics in one pass; `CASE` is the portable version.
+- Postgres pivots with conditional aggregation; keep marts long unless the columns are fixed.
+- Use `100.0`, `nullif` and `coalesce` for every ratio.
+- `width_bucket` builds histograms in SQL.
+
+=== m03l4 | Lab: throughput and turnaround metrics | 45
+
+## Goal
+
+Produce the four metrics that will become your `mart_throughput_daily` and `mart_protocol_durations` models: daily volume against booked demand, turnaround time percentiles, room utilisation, and the gap analysis that shows lost scanner time.
+
+> [!lab] Time and output
+> 45–60 minutes. Output: four queries saved in `docs/sql_drills.md`, plus one insight paragraph and one chart sketch.
+
+Setup: reuse `raw.exams` from Module 2. Add the rooms and staffing reference data:
+
+```sql title="sql/03_seed_reference.sql"
+drop table if exists raw.rooms;
+create table raw.rooms (
+  room_code      text primary key,
+  display_name   text not null,
+  scanner_model  text,
+  is_active      boolean default true,
+  open_time      time default '07:00',
+  close_time     time default '19:00'
+);
+
+insert into raw.rooms (room_code, display_name, scanner_model) values
+  ('MRI-1', 'MRI Suite 1 — 3T',        'Siemens MAGNETOM Vida'),
+  ('MRI-2', 'MRI Suite 2 — 1.5T',      'GE SIGNA Artist'),
+  ('CT-1',  'CT Suite 1 — 128 slice',  'Canon Aquilion');
+
+drop table if exists raw.staffing;
+create table raw.staffing (
+  shift_id        text primary key,
+  technologist_id text not null,
+  room            text,
+  shift_start     timestamptz,
+  shift_end       timestamptz
+);
+
+insert into raw.staffing
+select 'SH' || lpad(g::text, 5, '0'),
+       'TECH' || lpad((1 + (g % 7))::text, 2, '0'),
+       (array['MRI-1','MRI-2','CT-1'])[1 + (g % 3)],
+       timestamptz '2026-01-01 07:00:00' + (g % 60) * interval '1 day',
+       timestamptz '2026-01-01 19:00:00' + (g % 60) * interval '1 day'
+from generate_series(1, 180) g;
+```
+
+## Metric 1 — Daily volume vs booked demand
+
+"Booked" is every scheduled exam; "completed" is what happened. The gap is your operational loss.
+
+```sql title="psql"
+with days as (
+  select generate_series(date '2026-01-01', date '2026-10-27', interval '1 day')::date as day
+),
+daily as (
+  select (scheduled_start at time zone 'America/New_York')::date as day,
+         count(*)                                        as booked,
+         count(*) filter (where status = 'completed')     as completed,
+         count(*) filter (where status in ('cancelled','no_show')) as lost
+  from raw.exams
+  group by 1
+)
+select d.day,
+       coalesce(x.booked, 0)    as booked,
+       coalesce(x.completed, 0) as completed,
+       coalesce(x.lost, 0)      as lost,
+       coalesce(x.completed, 0) - coalesce(x.lost, 0) as net
+from days d
+left join daily x using (day)
+order by d.day;
+```
+
+Check the row count: it must be exactly the number of days in the range, including days with zero exams. If you get fewer rows, your join dropped empty days and every chart built on it will lie.
+
+## Metric 2 — Turnaround percentiles per protocol
+
+Turnaround here is scan duration (`scan_end - scan_start`) for completed exams.
+
+```sql title="psql"
+select protocol,
+       count(*) as exams,
+       round(percentile_cont(0.5) within group (order by extract(epoch from (scan_end - scan_start))/60)::numeric, 1) as p50,
+       round(percentile_cont(0.9) within group (order by extract(epoch from (scan_end - scan_start))/60)::numeric, 1) as p90,
+       round(avg(extract(epoch from (scan_end - scan_start))/60)::numeric, 1) as avg_min,
+       round(max(extract(epoch from (scan_end - scan_start))/60)::numeric, 1) as max_min
+from raw.exams
+where status = 'completed'
+  and scan_end > scan_start          -- guard against the planted bad row
+group by protocol
+having count(*) >= 20
+order by p90 desc;
+```
+
+Then answer in writing: which protocol has the widest gap between p50 and p90, and what would that look like operationally (scheduling buffer, protocol review, patient prep)?
+
+## Metric 3 — Room utilisation
+
+Used minutes over available minutes. Available = open hours per active day, from `raw.rooms`.
+
+```sql title="psql"
+with used as (
+  select room,
+         sum(extract(epoch from (scan_end - scan_start)) / 60) as used_min,
+         count(*) as exams
+  from raw.exams
+  where status = 'completed' and scan_end > scan_start
+  group by room
+),
+available as (
+  select r.room_code as room,
+         count(distinct (d.day)) *
+         (extract(epoch from (r.close_time - r.open_time)) / 60) as available_min
+  from raw.rooms r
+  cross join (select generate_series(date '2026-01-01', date '2026-10-27', interval '1 day')::date as day) d
+  where extract(isodow from d.day) < 6      -- weekdays only
+    and r.is_active
+  group by r.room_code, r.open_time, r.close_time
+)
+select a.room,
+       u.exams,
+       round(u.used_min::numeric, 0)                                    as used_min,
+       round(a.available_min::numeric, 0)                               as available_min,
+       round(100.0 * u.used_min / nullif(a.available_min, 0), 1)        as utilisation_pct
+from available a
+left join used u using (room)
+order by utilisation_pct desc nulls last;
+```
+
+If utilisation comes out above 100%, you have found a modelling bug, not a miracle: either the "available" window is too small, exams are being counted twice, or scans are happening outside open hours. Chasing that number is a genuinely useful exercise.
+
+## Metric 4 — Lost time between exams
+
+```sql title="psql"
+with seq as (
+  select room, accession_id, scan_start, scan_end,
+         lag(scan_end) over (partition by room order by scan_start) as prev_end
+  from raw.exams
+  where status = 'completed' and scan_end > scan_start
+)
+select room,
+       count(*)                                                             as gaps,
+       round(avg(extract(epoch from (scan_start - prev_end))/60)::numeric, 1) as avg_gap_min,
+       round(percentile_cont(0.9) within group (order by extract(epoch from (scan_start - prev_end))/60)::numeric, 1) as p90_gap_min,
+       round(sum(greatest(extract(epoch from (scan_start - prev_end))/60, 0))::numeric, 0) as total_gap_min
+from seq
+where prev_end is not null
+group by room
+order by total_gap_min desc;
+```
+
+Note `greatest(..., 0)`: overlapping exams produce negative gaps, and you want those excluded from "lost time" rather than cancelling out real gaps elsewhere.
+
+## Deliverable
+
+Write `docs/metrics.md` with:
+
+1. The four queries, each with one sentence on what one row means.
+2. A table of the headline numbers.
+3. Three findings, each phrased as an operational claim with evidence: for example "MRI-2's p90 knee protocol is 71 minutes against a 45-minute booking slot, which explains the afternoon backlog in the gap analysis."
+4. One sentence on what you would do differently with twelve months of real data.
+
+## Prove it
+
+- [ ] Daily query returns exactly one row per calendar day, including zero days
+- [ ] Percentiles use `percentile_cont` and exclude negative durations
+- [ ] Utilisation is a ratio of used to available minutes, not exams per day
+- [ ] Gap analysis uses `lag()` and clamps negatives with `greatest`
+- [ ] Your three findings each cite a number
+
+> [!tip] This is the shape of the job
+> "Turn an operational question into a defensible metric" is the core loop of analytics engineering. You just did it four times. In Module 7 these queries become dbt models almost unchanged.

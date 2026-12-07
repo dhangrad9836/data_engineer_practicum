@@ -1,0 +1,815 @@
+=== m07l1 | Why dbt exists | 20
+
+## The problem it solves
+
+Before dbt, a warehouse team had a folder like this:
+
+```
+sql/exams_daily_v3_final_FIXED.sql
+sql/exams_daily_v4.sql
+sql/room_util_final(1).sql
+cron_run_all.sh
+```
+
+Each file knew its own table names, ran in whatever order someone remembered, and had no tests. When `raw.exams` gained a column, nobody knew which of the 60 scripts would break.
+
+dbt imposes five things on that folder:
+
+1. **Models are files, one SELECT per file.** SQL becomes code.
+2. **`ref()` creates dependencies.** dbt works out the build order from the graph instead of a shell script.
+3. **Tests are declarations.** `unique`, `not_null`, `accepted_values`, `relationships`, plus your own SQL assertions.
+4. **Documentation lives beside the model.** Descriptions and column docs generate a browsable site with lineage.
+5. **Environments are configuration.** The same project builds into your personal schema and into production with different targets.
+
+## What dbt is not
+
+- **Not an ingestion tool.** It does not extract. You load raw data first (your loader).
+- **Not a scheduler.** It does not know what time it is. Airflow (next module) runs it.
+- **Not a database.** It compiles and executes SQL against yours.
+- **Not a magic optimiser.** If your SQL joins badly, dbt will run bad SQL faster.
+
+Understanding the boundary is exactly what interviewers probe when they ask "where does dbt fit in your stack?" Answer: *after ingestion, before BI, invoked by the orchestrator.*
+
+## What a model looks like
+
+```sql title="models/staging/stg_exams.sql"
+with source as (
+    select * from {{ source('raw', 'exams') }}
+),
+deduped as (
+    select *, row_number() over (partition by accession_id order by _loaded_at desc) as rn
+    from source
+)
+select
+    accession_id,
+    upper(trim(modality)) as modality,
+    nullif(upper(trim(room)), '') as room_code,
+    status,
+    scheduled_start,
+    scan_start,
+    scan_end
+from deduped
+where rn = 1
+```
+
+`dbt run` compiles it to a `CREATE TABLE`/`CREATE VIEW` statement, executes it, and records success. `{{ source(...) }}` becomes the physical relation; `{{ ref(...) }}` too.
+
+## Why this is better than a Python script per table
+
+| Concern | Shell scripts | dbt |
+| --- | --- | --- |
+| Build order | Manual / cron order | Derived from `ref()` |
+| Rebuild one model | Re-run everything | `dbt run --select model+` |
+| Tests | Ad hoc | Declarative, run every build |
+| Docs & lineage | Tribal knowledge | Generated site |
+| Environment separation | Copy-paste | `target` + schema config |
+| Code review | Diff of SQL text | Diff of SQL text with resolved dependencies |
+
+You already write SQL well. dbt is the packaging that makes good SQL reviewable, testable and schedulable — which is most of the difference between "analyst who writes queries" and "engineer who owns a model".
+
+## The mental shift: ELT, not ETL
+
+Older stacks transformed data *before* loading it, in a Python/Spark job. Modern stacks load raw and transform **in the warehouse**, in SQL, with version control. Reasons: warehouse compute is elastic, SQL is widely understood, and transformations become reviewable by anyone who knows the data.
+
+dbt is the tool that made ELT the default. Your architecture in this course is ELT: loader lands raw, dbt does the rest.
+
+## Install it
+
+```bash title="terminal"
+cd ~/projects/iodp/dbt
+uv init --name iodp-dbt --python 3.12 2>/dev/null || true
+uv add dbt-core dbt-postgres
+uv run dbt --version
+```
+
+You should see `dbt-core` and `dbt-postgres` with matching versions. Mismatched adapter and core versions are the most common installation problem; let `uv add` resolve them together.
+
+## Key takeaways
+
+- dbt turns SELECT files into a dependency-ordered, tested, documented build.
+- It transforms; it does not extract or schedule.
+- `ref()` replaces manual ordering — the graph is the pipeline.
+- ELT in the warehouse is the modern default, and dbt is the standard tool for it.
+
+=== m07l2 | Project anatomy and sources | 24
+
+## Structure that scales
+
+```bash title="terminal"
+cd ~/projects/iodp/dbt
+uv run dbt init iodp_dbt --skip-profile-setup
+cd iodp_dbt
+```
+
+Resulting layout, which we will rearrange:
+
+```
+iodp_dbt/
+├── dbt_project.yml
+├── models/
+│   └── example/
+├── macros/
+├── snapshots/
+├── seeds/
+└── tests/
+```
+
+Target layout for this course:
+
+```
+dbt/
+├── dbt_project.yml
+├── profiles.yml.example
+├── packages.yml
+├── models/
+│   ├── staging/
+│   │   ├── _sources.yml
+│   │   ├── _staging.yml
+│   │   ├── stg_exams.sql
+│   │   ├── stg_rooms.sql
+│   │   ├── stg_scanner_events.sql
+│   │   └── stg_no_shows.sql
+│   └── marts/
+│       ├── _marts.yml
+│       ├── dim_date.sql
+│       ├── dim_room.sql
+│       ├── fct_exams.sql
+│       └── mart_room_daily.sql
+├── snapshots/
+│   └── dim_room_snapshot.sql
+├── tests/
+│   └── assert_no_overlapping_room_versions.sql
+└── seeds/
+    └── room_aliases.csv
+```
+
+The underscore prefix on YAML files is a convention (`_sources.yml`) that keeps property files above their models in a listing. Nothing magical.
+
+## dbt_project.yml
+
+```yaml title="dbt/dbt_project.yml"
+name: iodp
+version: "1.0.0"
+profile: iodp
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+snapshot-paths: ["snapshots"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+models:
+  iodp:
+    staging:
+      +materialized: view
+      +schema: staging
+    marts:
+      +materialized: table
+      +schema: marts
+
+seeds:
+  iodp:
+    room_aliases:
+      +column_types:
+        room_code: text
+        alias_name: text
+```
+
+`+schema: staging` makes dbt write those models to `staging` instead of the default target schema. This is how the layering from Module 5 becomes physical rather than aspirational.
+
+## profiles.yml: connection details, outside Git
+
+```yaml title="dbt/profiles.yml.example"
+iodp:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('PGHOST', 'localhost') }}"
+      port: "{{ env_var('PGPORT', '5432') | as_number }}"
+      user: "{{ env_var('PGUSER', 'iodp') }}"
+      password: "{{ env_var('PGPASSWORD') }}"
+      dbname: "{{ env_var('PGDATABASE', 'warehouse') }}"
+      schema: dev
+      threads: 4
+```
+
+Copy it to `~/.dbt/profiles.yml` (dbt's default location) or keep it in the project and pass `--profiles-dir .`. Note the pattern: `env_var` with defaults, so no credential is committed and the same file works locally and in CI.
+
+Verify everything before writing models:
+
+```bash title="terminal"
+cd ~/projects/iodp/dbt
+cp profiles.yml.example profiles.yml
+export PGPASSWORD=iodp
+uv run dbt debug --profiles-dir .
+```
+
+`dbt debug` checks the profile, the connection, and the project config. It is the first thing to run whenever anything is weird.
+
+## Sources: declare what you were given
+
+```yaml title="dbt/models/staging/_sources.yml"
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    description: "Landing tables written by the Python loader. Immutable, append-only."
+    freshness:
+      warn_after: { count: 26, period: hour }
+      error_after: { count: 50, period: hour }
+    loaded_at_field: _loaded_at
+    tables:
+      - name: exams
+        description: "One row per exported exam record, including duplicates."
+        columns:
+          - name: accession_id
+            description: "Exam accession number from the RIS."
+          - name: _loaded_at
+            description: "When the loader wrote this row."
+      - name: scanner_events
+      - name: rooms
+      - name: staffing
+      - name: no_shows
+```
+
+Why bother, when you could write `raw.exams` directly?
+
+- **Freshness checks work**: `dbt source freshness` compares `max(_loaded_at)` against your SLA.
+- **Tests attach to the boundary**: you can test raw data before blaming your own models.
+- **Renames stay in one place**: if the raw schema moves, you edit one YAML file.
+- **Lineage includes the origin**: the DAG shows where data enters.
+
+Then reference tables by name:
+
+```sql title="source_usage.sql"
+select * from {{ source('raw', 'exams') }}
+```
+
+## Seeds: small reference data in version control
+
+```csv title="dbt/seeds/room_aliases.csv"
+room_code,alias_name
+MRI-1,MRI SUITE A
+MRI-1,MRI SUITE 1
+MRI-2,MRI SUITE B
+CT-1,CT SUITE 1
+```
+
+```sql title="use_seed.sql"
+select * from {{ ref('room_aliases') }}
+```
+
+Seeds are for small, rarely-changing lookup tables that belong in review — mapping tables, code lists, holiday calendars. They are not for data. `dbt seed` loads them; they are rebuilt like any other node.
+
+## The commands you will use daily
+
+```bash title="terminal"
+uv run dbt debug --profiles-dir .        # is my connection OK
+uv run dbt deps                          # install packages
+uv run dbt seed                          # load CSV seeds
+uv run dbt run                           # build models
+uv run dbt test                          # run tests
+uv run dbt build                         # run + test, interleaved
+uv run dbt source freshness              # check raw freshness
+uv run dbt docs generate && uv run dbt docs serve --port 8081
+uv run dbt ls --select staging           # what would run
+uv run dbt compile --select stg_exams    # see the compiled SQL
+```
+
+`dbt build` is the command to standardise on: it runs models and their tests in dependency order, and skips downstream models when an upstream test fails. That is exactly the behaviour you want in a pipeline.
+
+## Key takeaways
+
+- Layered folders plus `+schema` config make the architecture physical.
+- Profiles live outside Git and use `env_var`, so environments differ only in configuration.
+- Declare sources to get freshness, boundary tests and lineage.
+- `dbt build` is the default command; `dbt debug` is the first diagnostic.
+
+=== m07l3 | ref(), the DAG, and materializations | 26
+
+## ref() is the whole point
+
+```sql title="models/marts/fct_exams.sql"
+select
+    e.accession_id,
+    r.room_key,
+    e.scan_start,
+    e.scan_end,
+    extract(epoch from (e.scan_end - e.scan_start)) / 60 as duration_minutes
+from {{ ref('stg_exams') }} e
+left join {{ ref('dim_room') }} r on e.room_code = r.room_code and r.is_current
+where e.status = 'completed'
+```
+
+`ref()` does three things a hard-coded name cannot:
+
+1. **Creates a dependency edge.** dbt reads every `ref()` at parse time and builds a DAG. `fct_exams` runs after `stg_exams` and `dim_room` — no ordering script.
+2. **Resolves the relation for the target.** In dev it points at `dev_staging.stg_exams`; in prod at `prod_staging.stg_exams`. Same code.
+3. **Enables selection.** `dbt run --select fct_exams+` knows what "downstream" means.
+
+The DAG is not documentation; it is the execution plan.
+
+## See the graph
+
+```bash title="terminal"
+uv run dbt ls --select +fct_exams          # ancestors (upstream)
+uv run dbt ls --select fct_exams+          # descendants (downstream)
+uv run dbt ls --select staging.*           # by path pattern
+uv run dbt ls --resource-type model        # models only
+```
+
+In `dbt docs serve`, the blue-green graph is this same structure rendered. Learning to read it is how you answer "what breaks if I change this?"
+
+## Configuring a model
+
+```sql title="in-model config"
+{{ config(materialized='table', tags=['marts']) }}
+
+select ...
+```
+
+Or project-wide in `dbt_project.yml`, or in a model's YAML. Precedence is: in-model config beats YAML beats project config. Use in-model config for exceptions, project config for the default behaviour of a folder.
+
+## Materializations
+
+| Materialization | Physical result | Rebuild cost | Use when |
+| --- | --- | --- | --- |
+| `view` | A view (query runs at read time) | Free | Staging, cheap models read by few queries |
+| `table` | A table (rebuilt entirely) | Full scan + write | Marts, expensive models read often |
+| `incremental` | A table, appended/merged | Only new rows | Large append-heavy facts |
+| `ephemeral` | A CTE, no object | n/a | Small shared logic, not queried directly |
+
+The trade-off is freshness versus cost. A view is always current but pushes compute to every consumer. A table is fast to read but stale until the next build. A dashboard hit 500 times a day should read a table; a staging layer queried only by the next model should be a view.
+
+> [!warn] Do not make everything a table
+> It is the most common over-correction. Twenty tables that each rebuild the full history nightly is a warehouse bill and a slow build for no benefit.
+
+## Selecting subsets
+
+```bash title="terminal"
+uv run dbt run --select stg_exams            # one model
+uv run dbt run --select staging              # one folder
+uv run dbt build --select +fct_exams         # the model and everything upstream
+uv run dbt build --select fct_exams+         # the model and everything downstream
+uv run dbt build --select staging+ --exclude mart_room_daily
+uv run dbt build --select state:modified+ --defer --state ./prod-artifacts   # CI slim build
+```
+
+The `+` syntax is worth memorising: prefix means "and ancestors", suffix means "and descendants". `+model+` means both directions.
+
+`state:modified+` compares against previously saved `manifest.json` and builds changed models plus descendants — the backbone of fast CI (Module 12).
+
+## Debugging with compiled SQL
+
+```bash title="terminal"
+uv run dbt compile --select fct_exams
+cat target/compiled/iodp/models/marts/fct_exams.sql
+```
+
+Every Jinja confusion dissolves when you read the compiled SQL. Make this your first move when a model "returns nothing": usually a `ref()` points somewhere unexpected, or a macro expanded to something you did not intend.
+
+## An example DAG, built deliberately
+
+```sql title="models/marts/dim_protocol.sql"
+with protocols as (
+    select distinct protocol
+    from {{ ref('stg_exams') }}
+    where protocol is not null
+)
+select
+    md5(protocol) as protocol_key,
+    protocol                as protocol_name,
+    case
+        when protocol ilike 'MRI%' then 'MRI'
+        when protocol ilike 'CT%'  then 'CT'
+        else 'OTHER'
+    end                     as modality,
+    current_timestamp       as _built_at
+from protocols
+```
+
+```sql title="models/marts/dim_date.sql"
+with days as (
+    select generate_series(
+        date '2024-01-01',
+        date '2027-12-31',
+        interval '1 day'
+    )::date as date_day
+)
+select
+    to_char(date_day, 'YYYYMMDD')::int as date_key,
+    date_day,
+    extract(isodow from date_day)      as iso_dow,
+    to_char(date_day, 'Dy')            as day_name,
+    date_trunc('week', date_day)::date as week_start,
+    date_trunc('month', date_day)::date as month_start,
+    extract(year from date_day)::int   as year,
+    extract(isodow from date_day) >= 6 as is_weekend
+from days
+```
+
+A `dim_date` built once from `generate_series` is a small model with outsized value: every mart joins it for complete calendars and consistent week boundaries.
+
+## Key takeaways
+
+- `ref()` builds the DAG, resolves schemas, and enables selection — never hard-code a table name.
+- `+` selects upstream, `model+` downstream; `dbt ls` previews any selection.
+- Views for cheap staging, tables for marts, incremental for large facts, ephemeral for shared logic.
+- Read compiled SQL when behaviour surprises you.
+
+=== m07l4 | Tests and docs in dbt | 22
+
+## Four generic tests cover most of it
+
+```yaml title="models/marts/_marts.yml"
+version: 2
+
+models:
+  - name: fct_exams
+    description: "One row per scheduled exam appointment. Includes cancelled and no-show exams."
+    columns:
+      - name: accession_id
+        description: "RIS accession number; unique per appointment."
+        data_tests:
+          - unique
+          - not_null
+      - name: status
+        data_tests:
+          - accepted_values:
+              values: ['completed', 'cancelled', 'no_show', 'in_progress', 'unknown']
+      - name: room_key
+        data_tests:
+          - relationships:
+              to: ref('dim_room')
+              field: room_key
+      - name: duration_minutes
+        data_tests:
+          - not_null:
+              config:
+                where: "status = 'completed'"
+```
+
+| Test | Catches |
+| --- | --- |
+| `unique` | Grain violations, duplicate joins |
+| `not_null` | Missing keys, broken upstream joins |
+| `accepted_values` | New status codes, spelling drift, unexpected domains |
+| `relationships` | Orphaned foreign keys — the fact points at a dimension row that does not exist |
+
+`relationships` is the one beginners skip and later regret. Without it, a fact can reference `room_key = NULL` for eighteen months and nobody notices until a `JOIN` silently drops 4% of revenue.
+
+## Severity and where failures go
+
+```yaml title="severity.yml"
+      - name: room_key
+        data_tests:
+          - relationships:
+              to: ref('dim_room')
+              field: room_key
+              config:
+                severity: warn          # warn (default is error)
+                store_failures: true    # write failing rows to a table
+                limit: 1000
+```
+
+`severity: warn` keeps the build going while surfacing the problem — right for known, tolerated issues during a migration. `error` blocks downstream models, which is right for anything that would produce a wrong number.
+
+`store_failures: true` writes failing rows to `<schema>_dbt_test_failures.<test_name>`. That table is what you query at 6 a.m. to find out *which* rows are wrong, not just that something is.
+
+## Singular tests: when SQL says it better
+
+```sql title="tests/assert_no_negative_durations.sql"
+select accession_id, scan_start, scan_end
+from {{ ref('fct_exams') }}
+where scan_end < scan_start
+```
+
+A singular test is any SQL file returning rows; **any row returned is a failure**. That convention is worth internalising — it makes tests trivial to write and easy to reason about.
+
+More examples:
+
+```sql title="tests/assert_no_duplicate_room_versions.sql"
+select room_code
+from {{ ref('dim_room') }}
+where is_current
+group by room_code
+having count(*) > 1
+```
+
+```sql title="tests/assert_daily_volume_within_band.sql"
+with daily as (
+    select date_key, count(*) as exams
+    from {{ ref('fct_exams') }}
+    where is_completed
+    group by 1
+)
+select * from daily
+where exams > 500 or exams < 5
+```
+
+That last one is a **volume test** disguised as a singular test. It catches the failure mode schema tests cannot: the pipeline ran, everything is well-formed, and the data is missing.
+
+## Tests versus constraints
+
+Postgres can enforce primary keys and foreign keys. Why test instead?
+
+- Warehouses like BigQuery and Snowflake do not enforce constraints at all, so tests are portable.
+- Tests can encode *business* rules (`p90 duration < 120`) that no constraint expresses.
+- Constraints on a big load slow ingestion; tests run after the build.
+- A failing test gives you the offending rows, not just an error.
+
+In your local Postgres, use both: constraints on raw tables where cheap, tests on models where semantics live.
+
+## Docs that earn their keep
+
+```yaml title="models/staging/_staging.yml"
+version: 2
+
+models:
+  - name: stg_exams
+    description: >
+      Cleaned exam records: deduplicated on accession_id (newest _loaded_at wins),
+      status standardised to lowercase, empty room codes converted to NULL.
+      Grain: one row per accession_id.
+    columns:
+      - name: room_code
+        description: "Room identifier, NULL when the source export had no room assigned."
+```
+
+```bash title="terminal"
+uv run dbt docs generate
+uv run dbt docs serve --port 8081
+```
+
+The generated site gives you: searchable model list, column-level descriptions, the lineage graph, compiled SQL, and test results. Two things matter professionally:
+
+1. A description that states the **grain** and the **cleaning decisions** is documentation. A description that says "the exams table" is decoration.
+2. Lineage is how you answer "which dashboards does this change affect?"
+
+## A test strategy that is not just "add tests"
+
+| Layer | What to test | Example |
+| --- | --- | --- |
+| Sources | Structure and freshness | `not_null` on keys, `source freshness` |
+| Staging | Grain and standardisation | `unique` on `accession_id`, `accepted_values` on status |
+| Marts | Business invariants | `relationships`, duration ≥ 0, volume band |
+| Aggregates | Arithmetic sanity | utilisation ≤ 100, rates between 0 and 1 |
+
+Write the test *after* you have been burned once by that specific bug. That is not laziness; it is how you build a suite that catches real failures instead of theoretical ones.
+
+## Key takeaways
+
+- `unique`, `not_null`, `accepted_values`, `relationships` cover most structural risk.
+- Singular tests return failing rows; that convention makes them cheap to write.
+- Volume and freshness tests catch the silent failures schema tests miss.
+- Descriptions must state grain and cleaning decisions, not table names.
+
+=== m07l5 | Lab: staging and dimension models | 50
+
+## Goal
+
+Build the staging layer and the three core dimensions, wired to `raw` via sources, with grain tests and descriptions. By the end, `dbt build` passes and the docs site shows a connected graph.
+
+> [!lab] Time and output
+> 60–90 minutes. Output: four staging models, `dim_date`, `dim_protocol`, `dim_room`; passing `dbt build`; docs generated.
+
+## Step 1 — Point dbt at your data
+
+```bash title="terminal"
+cd ~/projects/iodp/dbt
+export PGPASSWORD=iodp
+uv run dbt debug --profiles-dir .
+```
+
+If this fails, fix it before writing models: wrong password, wrong port (5432 vs 5433), or the container is not running.
+
+## Step 2 — Sources
+
+Create `models/staging/_sources.yml` from Module 7.2, listing `exams`, `scanner_events`, `rooms`, `staffing`, `no_shows`. Note: if you have not loaded `rooms` yet, run the seed SQL from Module 3 first.
+
+## Step 3 — stg_exams
+
+```sql title="models/staging/stg_exams.sql"
+with source as (
+    select * from {{ source('raw', 'exams') }}
+),
+
+deduped as (
+    select *,
+           row_number() over (
+               partition by accession_id
+               order by _loaded_at desc, _row_number desc
+           ) as rn
+    from source
+    where accession_id is not null
+)
+
+select
+    accession_id::text                                        as accession_id,
+    patient_id::text                                          as patient_id,
+    upper(trim(modality))                                     as modality,
+    upper(trim(body_part))                                    as body_part,
+    trim(protocol)                                            as protocol,
+    nullif(upper(trim(room)), '')                             as room_code,
+    technologist_id::text                                     as technologist_id,
+    scheduled_start::timestamptz                              as scheduled_start,
+    scan_start::timestamptz                                   as scan_start,
+    scan_end::timestamptz                                     as scan_end,
+    case lower(trim(status))
+        when 'completed'   then 'completed'
+        when 'no_show'     then 'no_show'
+        when 'cancelled'   then 'cancelled'
+        when 'in_progress' then 'in_progress'
+        else 'unknown'
+    end                                                       as status,
+    coalesce(contrast, false)                                 as used_contrast,
+    extract(epoch from (scan_end - scan_start)) / 60           as duration_minutes,
+    _loaded_at,
+    _source_file
+from deduped
+where rn = 1
+```
+
+Decisions embedded here, each worth a line in `docs/decisions.md`: newest row wins the duplicate, status is standardised, empty room becomes NULL, duration is computed once here rather than in five places.
+
+## Step 4 — The other staging models
+
+```sql title="models/staging/stg_rooms.sql"
+select
+    upper(trim(room_code))       as room_code,
+    trim(display_name)           as display_name,
+    trim(scanner_model)          as scanner_model,
+    coalesce(is_active, true)    as is_active,
+    open_time,
+    close_time,
+    _loaded_at
+from {{ source('raw', 'rooms') }}
+where room_code is not null
+```
+
+```sql title="models/staging/stg_scanner_events.sql"
+select
+    event_id,
+    event_ts at time zone 'UTC'          as event_ts_utc,
+    upper(trim(room))                    as room_code,
+    lower(trim(event_type))              as event_type,
+    sequence_count,
+    helium_level_pct,
+    _loaded_at
+from {{ source('raw', 'scanner_events') }}
+where event_id is not null
+```
+
+```sql title="models/staging/stg_no_shows.sql"
+select
+    log_id,
+    accession_id,
+    logged_at::timestamptz     as logged_at,
+    lower(trim(reason_code))   as reason_code,
+    notice_hours::numeric      as notice_hours
+from {{ source('raw', 'no_shows') }}
+```
+
+## Step 5 — Dimensions
+
+```sql title="models/marts/dim_date.sql"
+{{ config(materialized='table') }}
+
+with days as (
+    select generate_series(date '2024-01-01', date '2027-12-31', interval '1 day')::date as date_day
+)
+select
+    to_char(date_day, 'YYYYMMDD')::int   as date_key,
+    date_day,
+    extract(isodow from date_day)        as iso_dow,
+    to_char(date_day, 'Dy')              as day_name,
+    date_trunc('week', date_day)::date   as week_start,
+    date_trunc('month', date_day)::date  as month_start,
+    date_trunc('quarter', date_day)::date as quarter_start,
+    extract(year from date_day)::int     as year,
+    extract(isodow from date_day) >= 6   as is_weekend
+from days
+```
+
+```sql title="models/marts/dim_protocol.sql"
+select
+    md5(protocol)  as protocol_key,
+    protocol       as protocol_name,
+    case
+        when protocol ilike 'MRI%' then 'MRI'
+        when protocol ilike 'CT%'  then 'CT'
+        else 'OTHER'
+    end            as modality
+from (
+    select distinct protocol
+    from {{ ref('stg_exams') }}
+    where protocol is not null and protocol <> ''
+) p
+```
+
+```sql title="models/marts/dim_room.sql"
+select
+    md5(room_code)     as room_key,
+    room_code,
+    display_name,
+    scanner_model,
+    is_active,
+    open_time,
+    close_time,
+    true               as is_current
+from {{ ref('stg_rooms') }}
+```
+
+`dim_room` is Type 1 for now. Module 8 adds history with a snapshot, and you will feel exactly why it is needed when you try to report on a room that was renamed.
+
+## Step 6 — Tests
+
+```yaml title="models/staging/_staging.yml"
+version: 2
+
+models:
+  - name: stg_exams
+    description: >
+      Cleaned exams. Deduplicated on accession_id (newest load wins), status standardised
+      to lowercase, blank room codes become NULL. Grain: one row per accession_id.
+    columns:
+      - name: accession_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              values: ['completed', 'cancelled', 'no_show', 'in_progress', 'unknown']
+      - name: modality
+        data_tests:
+          - accepted_values:
+              values: ['MRI', 'CT', 'US', 'XR']
+
+  - name: stg_rooms
+    columns:
+      - name: room_code
+        data_tests: [unique, not_null]
+
+  - name: stg_scanner_events
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+```
+
+```yaml title="models/marts/_marts.yml"
+version: 2
+
+models:
+  - name: dim_room
+    description: "One row per room (Type 1 in v1; snapshot added in Module 8)."
+    columns:
+      - name: room_key
+        data_tests: [unique, not_null]
+      - name: room_code
+        data_tests: [unique, not_null]
+
+  - name: dim_date
+    description: "Calendar spine, 2024-01-01 to 2027-12-31. One row per day."
+    columns:
+      - name: date_key
+        data_tests: [unique, not_null]
+
+  - name: dim_protocol
+    description: "One row per distinct protocol name in staging."
+    columns:
+      - name: protocol_key
+        data_tests: [unique, not_null]
+```
+
+## Step 7 — Build and inspect
+
+```bash title="terminal"
+uv run dbt build
+uv run dbt docs generate
+uv run dbt docs serve --port 8081
+```
+
+Then check the results by hand:
+
+```sql title="psql"
+select count(*) as rows, count(distinct accession_id) as distinct_ids from staging.stg_exams;
+select status, count(*) from staging.stg_exams group by 1 order by 2 desc;
+select count(*) from marts.dim_date;
+select room_code, display_name, is_current from marts.dim_room;
+```
+
+`rows` and `distinct_ids` must match. `status` must show only the five accepted values — no `Completed`, no `COMPLETED`. `dim_date` must have 1,461 rows (2024–2027 inclusive).
+
+## Prove it
+
+- [ ] `dbt build` passes every test
+- [ ] `stg_exams` row count equals distinct accession ids
+- [ ] Status values are exactly the five accepted ones
+- [ ] `dim_date` row count is 1,461
+- [ ] The lineage graph shows raw → staging → marts
+- [ ] Every model has a description stating its grain
+- [ ] `docs/decisions.md` records the dedupe rule and the NULL-room decision
+
+> [!tip] If a test fails, read `store_failures`
+> Add `store_failures: true` to the failing test, rerun, then query `<schema>_dbt_test_failures`. The failing rows tell you the story in seconds; guessing from the test name does not.

@@ -1,0 +1,22 @@
+# Copy to profiles.yml (or ~/.dbt/profiles.yml) and never commit real credentials.
+iodp:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('PGHOST', 'localhost') }}"
+      port: "{{ env_var('PGPORT', '5432') | as_number }}"
+      user: "{{ env_var('PGUSER', 'iodp') }}"
+      password: "{{ env_var('PGPASSWORD') }}"
+      dbname: "{{ env_var('PGDATABASE', 'warehouse') }}"
+      schema: dev
+      threads: 4
+    ci:
+      type: postgres
+      host: "{{ env_var('PGHOST', 'localhost') }}"
+      port: "{{ env_var('PGPORT', '5432') | as_number }}"
+      user: "{{ env_var('PGUSER', 'postgres') }}"
+      password: "{{ env_var('PGPASSWORD', 'postgres') }}"
+      dbname: "{{ env_var('PGDATABASE', 'warehouse_ci') }}"
+      schema: "ci_{{ env_var('CI_RUN_ID', '0') }}"
+      threads: 2

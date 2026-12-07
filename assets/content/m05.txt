@@ -1,0 +1,569 @@
+=== m05l1 | Grain is the whole game | 22
+
+## One sentence per table
+
+The grain of a table is **what one row represents**, stated so precisely that a stranger could count rows from source data and match your count.
+
+Weak grains, the kind that cause rework:
+
+- "Exam data" — a row per exam? per exam per room? per exam per status change?
+- "Daily numbers" — per day per room? per day per protocol?
+- "Patient visits" — one visit can have three exams.
+
+Strong grains:
+
+- `fct_exams`: one row per **scheduled exam appointment** (identified by `accession_id`).
+- `fct_scanner_events`: one row per **scanner event** (identified by `event_id`).
+- `mart_room_daily`: one row per **room per calendar day**.
+- `dim_protocol`: one row per **protocol name as used by the department**.
+
+Once the grain is written down, half the design decisions answer themselves: which keys are allowed, which measures are valid, what the unique test should be, and what a duplicate means.
+
+## Why it goes wrong
+
+Grain errors are almost always one of four things:
+
+1. **Mixed grains.** A table that is "one row per exam" but also carries one room-level attribute per exam-day. Now aggregating by room double counts.
+2. **Silent duplication.** The source exports each exam twice when a patient is rescheduled, and nobody deduplicates. Counts are 1% high and nobody notices for a year.
+3. **Grain drift.** A new column arrives from `patient_notes` joined one-to-many, and the table quietly becomes exam × note. Every sum after that is wrong.
+4. **Ambiguous event definition.** "Cancellation" is a status on the exam in one system and a row in a log in another. Both are defensible; mixing them is not.
+
+## The tests that enforce grain
+
+A grain is only real if something fails when it is violated.
+
+```sql title="psql"
+-- dbt equivalent: a unique test on the key columns
+select accession_id, count(*) as n
+from marts.fct_exams
+group by accession_id
+having count(*) > 1;
+```
+
+```sql title="psql"
+-- for a composite grain (room, day)
+select room, activity_date, count(*) as n
+from marts.mart_room_daily
+group by 1, 2
+having count(*) > 1;
+```
+
+```yaml title="dbt schema.yml"
+models:
+  - name: fct_exams
+    description: "One row per scheduled exam appointment, identified by accession_id."
+    columns:
+      - name: accession_id
+        data_tests:
+          - unique
+          - not_null
+```
+
+That YAML is not bureaucracy. It is the grain, written where the build enforces it.
+
+## Counting rows to prove the grain
+
+Before modelling, verify with the source:
+
+```sql title="psql"
+select count(*) as rows,
+       count(distinct accession_id) as distinct_accessions,
+       count(*) - count(distinct accession_id) as duplicates
+from raw.exams;
+```
+
+If `duplicates > 0`, you have a decision to make *now*: which copy is authoritative? Newest `created_at`? Last status? The answer belongs in `docs/decisions.md`, and the dedupe belongs in staging.
+
+## Grain in the IODP design
+
+| Table | Grain | Key |
+| --- | --- | --- |
+| `stg_exams` | one row per exported exam record | `accession_id` after dedupe |
+| `fct_exams` | one row per scheduled exam appointment | `accession_id` |
+| `fct_scanner_events` | one row per scanner event | `event_id` |
+| `dim_room` | one row per room per version (SCD2) | `room_key` |
+| `dim_protocol` | one row per protocol | `protocol_key` |
+| `dim_date` | one row per calendar day | `date_key` |
+| `mart_room_daily` | one row per room per active day | `(room_key, date_key)` |
+
+Read that table aloud. If you can, you can defend the model in an interview — which is exactly what the question "walk me through your data model" is testing.
+
+## The test you should apply to any new table
+
+Ask four questions in order:
+
+1. What does one row represent?
+2. What uniquely identifies it?
+3. What is the source of that key, and can it change?
+4. If this table were joined to itself on the key, would the row count change?
+
+If any answer is "not sure", stop modelling. You are one join away from a wrong dashboard.
+
+## Key takeaways
+
+- Grain is a one-sentence definition of a row, precise enough to verify by counting.
+- Most modelling bugs are mixed grain, silent duplication, grain drift, or an ambiguous event definition.
+- Encode the grain as a unique test on the key so violations fail the build.
+- Verify duplicates in the source *before* designing; dedupe belongs in staging.
+
+=== m05l2 | Facts, dimensions, star schemas | 26
+
+## The two shapes
+
+**Dimensions** are the nouns: who, what, where, when. Wide, descriptive, mostly text, relatively few rows, joined to facts by key.
+
+**Facts** are the verbs: an exam happened, an event fired, an order shipped. Narrow, numeric, many rows, one foreign key per dimension plus measures.
+
+```
+             dim_date
+                │
+dim_room ── fct_exams ── dim_protocol
+                │
+        dim_technologist
+```
+
+That is a star schema: one fact in the middle, dimensions arranged around it. It is popular because it is *queryable by humans*: every metric is "filter dimensions, aggregate measures".
+
+## A concrete fact table
+
+```sql title="marts/fct_exams.sql"
+select
+    e.accession_id,
+    r.room_key,
+    p.protocol_key,
+    t.technologist_key,
+    d.date_key,
+    e.scheduled_start,
+    e.scan_start,
+    e.scan_end,
+    extract(epoch from (e.scan_end - e.scan_start)) / 60 as duration_minutes,
+    e.is_completed,
+    e.is_no_show,
+    e.used_contrast,
+    1 as exam_count
+from staging.stg_exams e
+left join marts.dim_room  r on e.room = r.room_code and r.is_current
+left join marts.dim_protocol p on e.protocol = p.protocol_name
+left join marts.dim_technologist t on e.technologist_id = t.technologist_id
+left join marts.dim_date d on (e.scan_start at time zone 'America/New_York')::date = d.date_day
+```
+
+Design points worth defending:
+
+- `exam_count = 1` looks silly but makes `sum(exam_count)` work identically to `count(*)`, which matters for average-of-averages pitfalls later.
+- Measures are numeric and additive (duration, counts). Percentages are computed downstream, not stored.
+- Timestamps stay in the fact table (degenerate dimension values) so time-of-day analysis does not need a second join.
+- Boolean flags (`is_completed`) let `sum(case when …)` become simple and index-friendly.
+
+## What does *not* belong in a fact
+
+- Descriptive attributes like `room_name` or `scanner_model`. Those live in the dimension. Duplicating them means the same fact table can disagree with itself after a rename.
+- Pre-computed percentages. Store numerator and denominator; compute ratios at query time, so aggregation works at any grain.
+- One row per *possible* combination (a cross join of all rooms and days, filled with zeros). That belongs in a **periodic snapshot** mart, not the transaction fact.
+
+## Fact table flavours
+
+| Type | One row per | Example |
+| --- | --- | --- |
+| Transaction | one event | `fct_exams`, `fct_scanner_events` |
+| Periodic snapshot | one entity per period | room × day utilisation |
+| Accumulating snapshot | one entity across its lifecycle | appointment: booked → arrived → scanned → reported |
+
+The IODP daily marts are periodic snapshots. They are derived from the transaction facts and exist so dashboards do not recompute month-long aggregates on every page load.
+
+## Dimension design
+
+```sql title="marts/dim_room.sql"
+select
+    md5(room_code) as room_key,          -- deterministic surrogate key
+    room_code,
+    display_name,
+    scanner_model,
+    is_active,
+    open_time,
+    close_time,
+    true as is_current
+from staging.stg_rooms
+```
+
+Rules:
+
+- **Surrogate key**, generated deterministically (`md5` or a numeric hash), not a serial. Deterministic keys mean reruns produce the same key — essential for idempotency.
+- **Natural key** kept alongside for joins back to source and for debugging.
+- **Conformed**: the same dimension used by every fact that mentions a room.
+- **Descriptive columns only**: no measures, no aggregates.
+
+## Role-playing dimensions
+
+The date dimension appears multiple times in one fact: scheduled date, scan date, report date. Give it aliases rather than creating three tables:
+
+```sql title="role_playing.sql"
+select f.accession_id,
+       sched.date_day  as scheduled_date,
+       scan.date_day   as scan_date
+from marts.fct_exams f
+join marts.dim_date sched on f.scheduled_date_key = sched.date_key
+join marts.dim_date scan  on f.scan_date_key      = scan.date_key;
+```
+
+## Degenerate dimensions
+
+An identifier with no attributes — `accession_id` in `fct_exams` — is a *degenerate dimension*: it stays in the fact table because there is nothing to describe. Perfectly normal, and it is what makes drill-through to the source possible.
+
+## Junk dimensions
+
+Low-cardinality flags (`contrast`, `is_weekend`, `is_urgent`) can be lumped into one small dimension rather than adding five columns to the fact. At IODP's size, keeping them as fact columns is simpler; mention the alternative in an interview and you sound like you have read Kimball.
+
+## Slowly changing attributes in a fact
+
+A room's scanner model changes mid-year. If the fact table stored `scanner_model`, historical facts would suddenly claim the new machine was always there. Dimensions solve this: the fact points at the version that was true at the time. That is the entire reason SCD2 exists, and it is next lesson.
+
+## Key takeaways
+
+- Facts = events with measures and foreign keys; dimensions = descriptive context.
+- Store additive measures and booleans; compute ratios downstream.
+- Use deterministic surrogate keys so reruns are stable.
+- Conform dimensions across facts; role-play `dim_date` with aliases.
+- Keep descriptive text out of facts — that is how a model drifts into inconsistency.
+
+=== m05l3 | History and slowly changing dimensions | 24
+
+## The problem
+
+On 1 March, MRI-1's scanner is replaced and the department renames the room from "MRI Suite A" to "MRI Suite 1 — 3T". Now:
+
+- Yesterday's dashboard says the old exams happened in a room that no longer exists.
+- Last year's report suddenly attributes all old exams to the new machine.
+- An audit asks which scanner produced a study in February, and you cannot answer.
+
+Overwrite semantics destroy the ability to answer historical questions. SCD types are the vocabulary for choosing what to keep.
+
+## Type 1: overwrite
+
+```sql title="type1.sql"
+update marts.dim_room
+set display_name = 'MRI Suite 1 — 3T'
+where room_code = 'MRI-1';
+```
+
+Simple, no history. Correct when the attribute was simply wrong (a typo) and wrong when the attribute changed in reality.
+
+## Type 2: add a row (the default for facts)
+
+| room_key | room_code | display_name | valid_from | valid_to | is_current |
+| --- | --- | --- | --- | --- | --- |
+| a1b2 | MRI-1 | MRI Suite A | 2024-01-01 | 2026-03-01 | false |
+| c3d4 | MRI-1 | MRI Suite 1 — 3T | 2026-03-01 | 9999-12-31 | true |
+
+Rules that make SCD2 usable:
+
+- `valid_from` is inclusive, `valid_to` is exclusive (`>= from and < to`). Half-open intervals avoid gaps and double counting at boundaries.
+- Exactly one row per natural key has `is_current = true`.
+- Facts join on the version valid **at event time**, not on `is_current` — unless you deliberately want current attributes.
+- The surrogate key changes per version; the natural key does not.
+
+Joining a fact to the version that was true when it happened:
+
+```sql title="as_of_join.sql"
+select f.accession_id, r.display_name
+from marts.fct_exams f
+join marts.dim_room r
+  on r.room_code = f.room_code
+ and f.scheduled_start >= r.valid_from
+ and f.scheduled_start <  r.valid_to;
+```
+
+That is a range join: correct, and slower than an equality join. On large facts, pre-compute the `room_key` in the fact at load time using exactly this logic — then dashboards join on equality.
+
+## Type 3: previous value on the same row
+
+| room_code | current_name | previous_name | changed_at |
+| --- | --- | --- | --- |
+
+Cheap, keeps only one prior value, and it cannot answer "what did it look like two versions ago". Rarely the right answer, occasionally a pragmatic one for a single attribute.
+
+## Choosing, in practice
+
+| Situation | Choice |
+| --- | --- |
+| Typo or standardisation fix | Type 1 (overwrite) |
+| Real-world attribute change that affects historical reporting | Type 2 |
+| Only the immediately previous value matters | Type 3 |
+| No history needed, dimensions are static reference data | Type 1 |
+
+Default to Type 2 for anything a report might slice by historically: room, protocol, technologist, insurance, department. It costs a join and buys correctness.
+
+## SCD2 in dbt: snapshots
+
+```yaml title="dbt/snapshots/dim_room_snapshot.sql"
+{% snapshot dim_room_snapshot %}
+{{ config(
+    target_schema='snapshots',
+    unique_key='room_code',
+    strategy='check',
+    check_cols=['display_name', 'scanner_model', 'is_active']
+) }}
+select * from {{ source('raw', 'rooms') }}
+{% endsnapshot %}
+```
+
+dbt adds `dbt_valid_from`, `dbt_valid_to` and `dbt_scd_id`. Run `dbt snapshot` after the source load, and it opens/closes versions automatically. The `timestamp` strategy (using an `updated_at` column) is more reliable than `check` when the source provides one — `check` compares column values, so it misses a change that reverts between runs.
+
+## The failure modes to know
+
+- **Two current rows.** Happens when a snapshot runs twice with a changed natural key, or a merge is misconfigured. Test `count(*) where is_current = 1` per key equals 1.
+- **Overlapping validity.** Usually caused by mixing inclusive/exclusive boundaries. Test that intervals do not overlap.
+- **Facts joining to the wrong version.** Usually `is_current = true` sneaking into a historical join. Review every join to a type-2 dimension and ask "as of when?".
+- **Exploding snapshots.** A column that changes on every load (a timestamp, a hash) makes every run create a new version. Never track volatile columns.
+
+## Key takeaways
+
+- Overwriting attributes rewrites history; SCD2 preserves it.
+- Half-open intervals, one current row, surrogate key per version.
+- Join facts to the version valid at event time; pre-compute the key for performance.
+- Track only meaningful columns in snapshots, never volatile ones.
+
+=== m05l4 | Layering: raw to staging to marts | 22
+
+## The three layers and their jobs
+
+| Layer | Also called | Contains | Rules |
+| --- | --- | --- | --- |
+| Raw | bronze, landing | Data exactly as received, plus load metadata | Append-only, never edited, never queried by BI |
+| Staging | silver, cleaned | One model per source table: renamed, cast, deduped | No joins, no business logic, tested |
+| Marts | gold, presentation | Facts, dimensions, aggregates | Documented, tested, stable interfaces for consumers |
+
+The most common beginner mistake is collapsing these into one. It feels efficient for two weeks and becomes unmaintainable in two months, because there is no place to replay from and no single place where cleaning happens.
+
+## Why raw must be immutable
+
+Raw is your undo button. When a bug is found in staging six weeks later, you fix the SQL and rebuild — without asking the source system for data it may no longer have. When an auditor asks what arrived on 3 March, you can show the exact bytes.
+
+Raw tables should carry metadata:
+
+```sql title="raw table shape"
+raw.exams (
+  ...source columns...,
+  _loaded_at      timestamptz not null default now(),
+  _source_file    text not null,
+  _file_checksum  text not null,
+  _row_number     integer not null      -- position in the source file, for debugging
+)
+```
+
+`_loaded_at` and `_file_checksum` are how you answer "which load produced this row?" — the question you will ask at 6 a.m. after a bad run.
+
+## Staging: one model per source, no business logic
+
+```sql title="staging/stg_exams.sql"
+with source as (
+    select * from {{ source('raw', 'exams') }}
+),
+
+deduped as (
+    select *
+    from source
+    qualify row_number() over (partition by accession_id order by _loaded_at desc) = 1
+)
+
+select
+    accession_id::text                                   as accession_id,
+    patient_id::text                                     as patient_id,
+    upper(trim(modality))                                as modality,
+    upper(trim(body_part))                               as body_part,
+    trim(protocol)                                       as protocol,
+    nullif(upper(trim(room)), '')                        as room_code,
+    technologist_id::text                                as technologist_id,
+    scheduled_start::timestamptz                         as scheduled_start,
+    scan_start::timestamptz                              as scan_start,
+    scan_end::timestamptz                                as scan_end,
+    case
+        when lower(trim(status)) = 'completed' then 'completed'
+        when lower(trim(status)) = 'no_show'   then 'no_show'
+        when lower(trim(status)) = 'cancelled' then 'cancelled'
+        when lower(trim(status)) = 'in_progress' then 'in_progress'
+        else 'unknown'
+    end                                                  as status,
+    coalesce(contrast, false)                            as used_contrast,
+    _loaded_at,
+    _source_file
+from deduped
+```
+
+```sql title="staging/stg_exams.sql (Postgres instead of qualify)"
+-- Postgres has no QUALIFY; use a subquery
+with source as (select * from {{ source('raw', 'exams') }}),
+ranked as (
+    select *, row_number() over (partition by accession_id order by _loaded_at desc) as rn
+    from source
+)
+select * from ranked where rn = 1
+```
+
+(That difference is worth knowing: `QUALIFY` exists in Snowflake and BigQuery, not Postgres. The subquery form works everywhere.)
+
+Notice what staging does *not* do: no joins to rooms, no duration calculation, no filtering to completed exams. Those are modelling decisions and belong in marts.
+
+## Marts: business logic, documented
+
+```sql title="marts/mart_protocol_durations.sql"
+select
+    p.protocol_name,
+    p.modality,
+    count(*)                                                              as exams,
+    round(percentile_cont(0.5) within group (order by f.duration_minutes)::numeric, 1) as p50_minutes,
+    round(percentile_cont(0.9) within group (order by f.duration_minutes)::numeric, 1) as p90_minutes
+from marts.fct_exams f
+join marts.dim_protocol p using (protocol_key)
+where f.is_completed
+  and f.duration_minutes > 0
+group by 1, 2
+```
+
+A mart model is where "which exams count, which exclusions apply" gets decided once. When the definition changes, you change it in one file and every dashboard follows.
+
+## Naming conventions that save hours
+
+```
+raw.exams                    source-faithful
+staging.stg_exams            stg_ prefix, one per source table
+staging.stg_rooms
+marts.fct_exams              fct_ for facts
+marts.dim_room               dim_ for dimensions
+marts.mart_room_daily        mart_ for aggregates serving a specific consumer
+```
+
+Prefixes make the layer obvious in any query, autocomplete list, or lineage graph. Schema separation alone is not enough — someone will paste a table into a query and need to know whether they are looking at cleaned data or business logic.
+
+## Layer discipline, as a checklist
+
+- [ ] Nothing reads from `raw` except staging models.
+- [ ] Staging models have no joins and no business rules.
+- [ ] Marts never reference `raw`.
+- [ ] Every mart model states its grain in a description.
+- [ ] Dashboards only query `marts`.
+
+Those five rules eliminate most lineage confusion, and they are exactly what an interviewer means by "how do you structure a warehouse?"
+
+## Key takeaways
+
+- Raw is immutable and replayable; staging is 1:1 cleaning; marts are documented business logic.
+- Carry load metadata in raw — it is how you debug and audit.
+- Business rules live in marts, never in staging.
+- Prefixes plus schemas make layers obvious at a glance.
+
+=== m05l5 | Lab: design the IODP schema | 45
+
+## Goal
+
+Produce the written design for the IODP model — grain, keys, dimensions, facts, marts — before you write a single dbt model. This document is what you will implement in Module 7, and it is the artefact you show when someone asks "explain your data model".
+
+> [!lab] Time and output
+> 60–90 minutes. Output: `docs/data_model.md` with a grain table, a star-schema diagram (ASCII is fine), a bus matrix, and open questions. Committed.
+
+## Step 1 — Inventory the sources
+
+```bash title="terminal"
+head -n 2 data/raw/exams.csv
+head -n 1 data/raw/scanner_events.jsonl | python -m json.tool
+head -n 3 data/raw/staffing.csv
+head -n 3 data/raw/no_shows.csv
+```
+
+For each file, write down: grain of the file, candidate key, columns that are descriptive, columns that are measures, and columns that are junk (empty, constant, unexplained).
+
+## Step 2 — Draft the grain table
+
+Copy this shape and fill it in. Every row must be one sentence.
+
+```markdown title="docs/data_model.md"
+| Table | Layer | Grain (one row per …) | Key | Notes |
+| --- | --- | --- | --- | --- |
+| stg_exams | staging | exported exam record | accession_id + _loaded_at | dedupe keeps newest |
+| stg_rooms | staging | room | room_code | |
+| stg_technologists | staging | technologist | technologist_id | |
+| stg_scanner_events | staging | scanner event | event_id | UTC timestamps |
+| stg_no_shows | staging | no-show/cancel log entry | log_id | joins to exam |
+| fct_exams | marts | scheduled exam appointment | accession_id | completed + cancelled |
+| fct_scanner_events | marts | scanner event | event_id | |
+| dim_room | marts | room version (SCD2) | room_key | |
+| dim_protocol | marts | protocol | protocol_key | |
+| dim_technologist | marts | technologist | technologist_key | |
+| dim_date | marts | calendar day | date_key | |
+| mart_room_daily | marts | room per active day | room_key + date_key | utilisation |
+| mart_protocol_durations | marts | protocol per month | protocol_key + month | p50/p90 |
+| mart_noshow_rate | marts | month per modality | month + modality | rates |
+```
+
+## Step 3 — Draw the star
+
+```
+                    ┌──────────────┐
+                    │   dim_date   │
+                    └──────┬───────┘
+┌──────────────┐           │            ┌──────────────────┐
+│   dim_room   │──────┐    │    ┌───────│  dim_protocol    │
+└──────────────┘      │    │    │       └──────────────────┘
+                      ▼    ▼    ▼
+                   ┌──────────────┐      ┌────────────────────┐
+                   │  fct_exams   │──────│ dim_technologist   │
+                   └──────┬───────┘      └────────────────────┘
+                          │
+                   ┌──────▼──────────┐
+                   │ fct_scanner_    │
+                   │ events          │
+                   └─────────────────┘
+```
+
+## Step 4 — The bus matrix
+
+Rows are business processes, columns are dimensions. A tick means the process can be sliced by that dimension. This is how you prove your dimensions are conformed.
+
+| Process | date | room | protocol | technologist | status |
+| --- | --- | --- | --- | --- | --- |
+| exam scheduled | ✓ | ✓ | ✓ | ✓ | ✓ |
+| exam completed | ✓ | ✓ | ✓ | ✓ | |
+| scanner event | ✓ | ✓ | | | |
+| no-show | ✓ | ✓ | ✓ | ✓ | ✓ |
+| shift worked | ✓ | ✓ | | ✓ | |
+
+Any column with ticks everywhere is a strong candidate for a conformed dimension. Any row with none is not a process worth modelling.
+
+## Step 5 — Decide the hard questions
+
+Write one paragraph each. These are the exact questions you will be asked in an interview.
+
+1. **What is the grain of `fct_exams`, and what do you do with duplicate accessions?** (Dedupe by `_loaded_at` descending; keep the newest; count duplicates as a monitored metric.)
+2. **When an exam is rescheduled, does it become two rows or one updated row?** (In the source, rescheduling creates a new appointment; decide and document. Your generator does not model it — note it as a known limitation.)
+3. **Which dimensions need SCD2?** (Room: scanner model and name change. Protocol: names get renamed. Technologist: rarely; use type 1.)
+4. **What does "no-show" mean, and how do you avoid double counting it with a cancelled status?** (Only `status = 'no_show'` counts; the log table is for reasons and notice time.)
+5. **Which timestamp defines the reporting day?** (`scan_start` for completed work, `scheduled_start` for demand — both are needed, which is why `dim_date` is role-played.)
+6. **How do you handle the 200 completed exams with no `scan_end`?** (Exclude from duration metrics, count them in a data-quality mart, and alert when the count exceeds a threshold.)
+
+## Step 6 — Write the exclusions list
+
+Every metric in a hospital gets argued about. Write the arguments down before someone else does:
+
+```markdown
+## Metric definitions
+
+- **completed_exam**: status = 'completed' AND scan_start IS NOT NULL AND scan_end > scan_start
+- **duration_minutes**: (scan_end - scan_start) in minutes, completed exams only
+- **utilisation**: sum(duration_minutes) / available_minutes for active weekdays, 07:00–19:00
+- **no_show_rate**: no_show / (completed + cancelled + no_show), excluding in_progress
+- **turnaround**: not modelled in v1 (needs arrival timestamps the source does not provide) — noted as a limitation
+```
+
+Being explicit about what you *cannot* compute is a mark of seniority, not weakness.
+
+## Prove it
+
+- [ ] Every table in the grain table has a one-sentence grain
+- [ ] The star diagram shows every fact and its dimensions
+- [ ] The bus matrix has at least five processes and four dimensions
+- [ ] All six hard questions have a written answer
+- [ ] The metric definitions include exclusions
+- [ ] `docs/data_model.md` is committed and linked from the README
+
+> [!tip] This document is interview currency
+> "Walk me through your model" is asked in nearly every data engineering interview. A crisp grain table plus a bus matrix answers it in ninety seconds and signals that you have actually built something.

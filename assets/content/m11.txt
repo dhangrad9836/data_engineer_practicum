@@ -1,0 +1,324 @@
+=== m11l1 | From question to metric | 22
+
+## A question is not a metric
+
+A manager says: *"Are we losing scanner hours?"*
+
+That sentence contains at least four different metrics. Choosing the wrong one produces a dashboard that is technically correct and operationally useless.
+
+- Exams per available hour (throughput)
+- Used minutes ÷ available minutes (utilisation)
+- Median gap between exams (idle time)
+- p90 turnaround versus booked slot length (overrun)
+
+The work is to pick the one that changes a decision, define it precisely, and say what it excludes.
+
+## The five parts of a usable definition
+
+| Part | Question | Example |
+| --- | --- | --- |
+| Population | Which rows count? | completed exams, weekdays, active rooms |
+| Calculation | Numerator ÷ denominator, or an aggregate | sum(used_minutes) ÷ available_minutes |
+| Grain | What one output row is | room per calendar day |
+| Exclusions | What is deliberately removed | cancelled, no-shows, maintenance days |
+| Decision | What changes at a threshold | add a slot if under 65% for two weeks |
+
+A definition missing any of these will be re-litigated in a meeting within a month.
+
+## Example: scanner utilisation
+
+```markdown title="docs/metrics.md"
+### scanner_utilisation
+
+**Question.** Are we using the scanner time we pay for?
+
+**Population.** Active rooms, weekdays only, 07:00–19:00 local, completed exams.
+**Calculation.** sum(exam duration in minutes) ÷ (open hours × count of weekdays in period).
+**Grain.** room × day, rolled up to week or month.
+**Exclusions.** Cancelled/no-show exams (no scanner time used), maintenance downtime,
+exams outside open hours.
+**Known limitation.** Turnover between patients is included as idle time, so a well-booked
+day with long protocols will show lower utilisation than a day of short scans.
+**Decision.** If a room is below 65% for two consecutive weeks while demand exists,
+review slot templates with the scheduling team.
+```
+
+That paragraph is the deliverable. SQL is easy once the paragraph exists; the reverse is not true.
+
+## Ratios: always name both halves
+
+Never publish a percentage without its components. A dashboard tile showing "78%" invites the question "78% of what?" — and if the denominator is wrong, nobody can tell.
+
+```sql title="ratio.sql"
+select
+    room_code,
+    sum(used_minutes)                                            as used_minutes,
+    sum(available_minutes)                                       as available_minutes,
+    round(100.0 * sum(used_minutes) / nullif(sum(available_minutes), 0), 1) as utilisation_pct
+from {{ ref('mart_room_daily') }}
+group by 1
+```
+
+Store numerator and denominator in the mart, compute the ratio in the query. Then any consumer can re-aggregate correctly at any grain, which is impossible if you only store the percentage.
+
+## Common traps
+
+**Averages of averages.** Averaging daily utilisation across rooms weights a quiet room equally with a busy one. Always re-aggregate from components: `sum(used) / sum(available)`.
+
+**Mixing populations.** A no-show rate computed as `no_shows / completed` exceeds 100% on bad months. The denominator is all booked exams.
+
+**Calendar days vs open days.** Dividing by 365 when the department runs 250 days understates utilisation by a third.
+
+**Daylight saving.** A "day" with 23 or 25 hours breaks hour-based denominators twice a year. Use open/close times, not `24`.
+
+**Survivorship.** Excluding cancelled exams from the denominator makes completion rate look great. Decide deliberately, and state it.
+
+## Who owns the number
+
+Every metric needs an owner — a person who answers "why did this move?" A tile with no owner becomes a tile nobody trusts.
+
+On a real team this is the analytics engineer for the definition and the operations manager for the business meaning. In your capstone, that is you, and the README should say so.
+
+## Key takeaways
+
+- Convert questions into metrics with population, calculation, grain, exclusions and a decision.
+- Publish numerator and denominator, never just a ratio.
+- Re-aggregate from components; averages of averages lie.
+- State known limitations — that is what makes a metric trustworthy.
+
+=== m11l2 | Metabase in practice | 24
+
+## Add it to the stack
+
+```yaml title="docker-compose.yml (addition)"
+  metabase:
+    image: metabase/metabase:v0.51.4
+    container_name: iodp-metabase
+    ports:
+      - "3000:3000"
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_DBNAME: metabase
+      MB_DB_PORT: 5432
+      MB_DB_USER: metabase
+      MB_DB_PASS: metabase
+      MB_DB_HOST: metabase-db
+    depends_on:
+      - metabase-db
+
+  metabase-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: metabase
+      POSTGRES_PASSWORD: metabase
+      POSTGRES_DB: metabase
+    volumes:
+      - mbdata:/var/lib/postgresql/data
+```
+
+```bash title="terminal"
+docker compose up -d metabase metabase-db
+# open http://localhost:3000, complete the setup wizard
+```
+
+Give Metabase its own database. Using your warehouse for Metabase's metadata mixes application state with analytics data — and makes a warehouse restore lose your dashboards.
+
+## Connect to the warehouse
+
+Setup wizard → **Add a database** → PostgreSQL:
+
+| Field | Value |
+| --- | --- |
+| Host | `postgres` (the service name, not `localhost`) |
+| Port | `5432` |
+| Database | `warehouse` |
+| Username | `iodp_readonly` |
+
+Create a **read-only** role for BI. A dashboard tool should never be able to write to your warehouse:
+
+```sql title="psql"
+create role iodp_readonly login password 'readonly';
+grant connect on database warehouse to iodp_readonly;
+grant usage on schema marts to iodp_readonly;
+grant select on all tables in schema marts to iodp_readonly;
+alter default privileges in schema marts grant select to iodp_readonly;
+```
+
+Then restrict what Metabase can see: Admin → Permissions → Data. Point it only at `marts`. Nobody needs the raw layer and its NULLs in a BI tool.
+
+## Three ways to build a question
+
+1. **Simple question** — pick a table, click filters and summaries. Fast, limited.
+2. **Custom question** — the notebook editor: joins, custom columns, filters. Good middle ground.
+3. **Native query** — write SQL. Full control, but now the logic lives in the BI tool where it cannot be tested or version-controlled.
+
+Rule of thumb: **logic belongs in dbt, presentation in Metabase.** If you find yourself writing a `CASE` statement that defines a business rule inside a saved question, move it to a mart and select from that.
+
+## Make the geometry match the question
+
+| Question | Chart | Why |
+| --- | --- | --- |
+| How did volume trend? | Line, one line per room | Trends need time on x |
+| Which room is underused? | Horizontal bar, sorted | Comparison needs a shared baseline |
+| How are durations distributed? | Histogram / bar of buckets | Shape, not central tendency |
+| Are we hitting the SLA this month? | Single number + target | The decision is threshold-based |
+| Where does time go? | Stacked bar (used vs idle) | Composition of a total |
+
+Two presentation rules that matter more than chart choice:
+
+- **Sort bars.** Unsorted bars make the reader do the comparison in their head.
+- **Show the denominator.** "1,240 exams" is meaningless without "of 1,390 booked".
+
+## Dashboard filters that behave
+
+Metabase filters attach to columns. If your mart has `date_day` as a `date` type (not a string), you get a proper date picker. Two practical notes:
+
+- Add a **date filter** bound to `date_day` on every tile, mapped consistently. Inconsistent mappings are the classic "the tiles disagree" bug.
+- Use a **field filter** for room or modality; it lets the viewer switch between all rooms and one.
+
+Caching: Metabase caches results per question. With a daily mart, set the cache TTL to match your refresh (for example 6 hours). Otherwise people see a stale chart and file a bug against the pipeline.
+
+## Subscriptions and trust
+
+A daily email or Slack subscription at 07:05 is often more valuable than the dashboard itself — it puts the number where the decision happens. Set one up for the operations manager persona and mention it in your README.
+
+Also: add a **last-updated** tile. `select max(_built_at) from marts.mart_room_daily` as a single number tells every viewer how fresh the data is, which prevents half the "is this current?" questions.
+
+## Key takeaways
+
+- Metabase gets its own metadata database and a read-only role on `marts` only.
+- Business logic in dbt, presentation in Metabase — never the reverse.
+- Match chart type to the question; sort bars and show denominators.
+- Cache TTL should equal mart freshness; add a last-updated tile.
+
+=== m11l3 | Lab: the MRI operations dashboard | 45
+
+## Goal
+
+Build a four-tile dashboard that answers the four IODP questions, with a date filter, a last-updated tile, and at least one subscription.
+
+> [!lab] Time and output
+> 60–75 minutes. Output: a published Metabase dashboard, a screenshot in `docs/`, and a written "what I would change with feedback" note.
+
+## Step 1 — Four questions, four tiles
+
+1. **Daily completed volume by room** (last 30 days) — line chart, one series per room.
+2. **Utilisation by room** (current month) — horizontal bar with a 65% target line.
+3. **No-show rate trend by modality** — line, monthly, percentage.
+4. **p90 duration vs booked slot by protocol** — bar, sorted descending, top 10.
+
+Each of these maps to a mart you already built. If a tile needs a new mart, that is the correct answer: build the mart, not a native query.
+
+## Step 2 — Build the tiles
+
+For tile 1, native SQL (or the notebook) against `marts.mart_room_daily`:
+
+```sql title="tile 1 — daily volume"
+select date_day, room_code, completed_exams
+from marts.mart_room_daily
+where date_day >= current_date - interval '30 days'
+order by date_day;
+```
+
+Visualisation: **Line**, x = `date_day`, y = `sum of completed_exams`, series = `room_code`.
+
+For tile 2:
+
+```sql title="tile 2 — utilisation"
+select room_code,
+       sum(used_minutes)     as used_minutes,
+       sum(available_minutes) as available_minutes,
+       round(100.0 * sum(used_minutes) / nullif(sum(available_minutes), 0), 1) as utilisation_pct
+from marts.mart_room_daily
+where date_day >= date_trunc('month', current_date)
+group by 1
+order by utilisation_pct desc;
+```
+
+Visualisation: **Bar** (horizontal), value = `utilisation_pct`, category = `room_code`. Add a goal line at 65.
+
+For tile 3:
+
+```sql title="tile 3 — no-show rate"
+select month_start, modality, noshow_pct
+from marts.mart_noshow_rate
+order by month_start;
+```
+
+Visualisation: **Line**, x = `month_start`, y = `noshow_pct`, series = `modality`.
+
+For tile 4:
+
+```sql title="tile 4 — p90 vs slot"
+select protocol_name,
+       max(p90_minutes) as p90_minutes
+from marts.mart_protocol_durations
+group by 1
+order by p90_minutes desc
+limit 10;
+```
+
+Visualisation: **Bar**, sorted descending.
+
+## Step 3 — Freshness tile
+
+```sql title="tile 5 — last updated"
+select max(date_day) as latest_day,
+       count(*)       as room_days
+from marts.mart_room_daily;
+```
+
+Single-number card. Label it clearly: "Data through". This one tile removes most "is this current?" questions.
+
+## Step 4 — Dashboard layout
+
+- Put the freshness tile and the headline volume in the top left; readers scan left-to-right, top-to-bottom.
+- One row per question, full width for the trend charts.
+- Date filter at the top, mapped to `date_day` on every tile that has it.
+- Title the dashboard for its audience: "MRI Operations — Daily", not "Dashboard 1".
+- Add a short text card: what each tile means, who owns it, and what to do when a number looks wrong.
+
+## Step 5 — Check the numbers by hand
+
+For each tile, verify one data point against SQL:
+
+```sql title="psql"
+select completed_exams from marts.mart_room_daily
+where date_day = date '2026-06-15' and room_code = 'MRI-1';
+```
+
+Compare with what the chart shows on that date. A dashboard you have not cross-checked is a rumour with colours.
+
+## Step 6 — Subscription
+
+Create a subscription (clock icon in the dashboard header) for weekdays at 07:05, as a Slack message or email to yourself in the lab. Note in the README how a real team would route it.
+
+## Step 7 — Write the critique
+
+```markdown title="docs/dashboard_notes.md"
+## What each tile decides
+- Volume by room → staffing and slot templates next week
+- Utilisation → whether to open/close a room
+- No-show trend → reminder policy experiments
+- p90 vs slot → protocol or booking-length changes
+
+## What I would change with feedback
+- Add a "booked vs completed" tile; volume alone hides demand
+- Utilisation should exclude turnover time once I have arrival timestamps
+- Split modality colours consistently across tiles (currently reusing colours)
+- No-show rate should show volume, since a rate on 3 exams is noise
+```
+
+That critique is interview gold: it shows you can evaluate your own output instead of defending it.
+
+## Prove it
+
+- [ ] Four question tiles plus a freshness tile, all reading from `marts`
+- [ ] Date filter mapped consistently on every applicable tile
+- [ ] Utilisation tile shows numerator and denominator, not just a percentage
+- [ ] One data point per tile verified against SQL by hand
+- [ ] A subscription exists and is described in the README
+- [ ] `docs/dashboard_notes.md` explains the decision behind each tile
+
+> [!tip] A dashboard is an argument
+> Every tile should make a claim someone could act on. If two tiles make the same claim, delete one. Four tiles that drive decisions beat sixteen that decorate a screen.

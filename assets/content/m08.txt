@@ -1,0 +1,681 @@
+=== m08l1 | Incremental models | 26
+
+## When a full rebuild stops being viable
+
+At 240,000 exams, rebuilding `fct_exams` nightly is trivial — a few seconds. At 240 million it is minutes of warehouse time, every night, for data that has not changed. Incremental materialisation processes only new or changed rows.
+
+```sql title="models/marts/fct_exams.sql"
+{{ config(
+    materialized='incremental',
+    unique_key='accession_id',
+    incremental_strategy='delete+insert',
+    on_schema_change='sync_all_columns'
+) }}
+
+select
+    e.accession_id,
+    r.room_key,
+    p.protocol_key,
+    d.date_key,
+    e.scheduled_start,
+    e.scan_start,
+    e.scan_end,
+    e.duration_minutes,
+    e.status = 'completed'   as is_completed,
+    e.status = 'no_show'     as is_no_show,
+    e.used_contrast,
+    1                        as exam_count,
+    e._loaded_at
+from {{ ref('stg_exams') }} e
+left join {{ ref('dim_room') }}     r on e.room_code = r.room_code and r.is_current
+left join {{ ref('dim_protocol') }} p on e.protocol  = p.protocol_name
+left join {{ ref('dim_date') }}     d on (e.scheduled_start at time zone 'America/New_York')::date = d.date_day
+
+{% if is_incremental() %}
+where e._loaded_at > (
+    select coalesce(max(_loaded_at), '1970-01-01'::timestamptz) - interval '2 days'
+    from {{ this }}
+)
+{% endif %}
+```
+
+Read it in three pieces:
+
+1. **The config** declares the strategy and the key.
+2. **`{% if is_incremental() %}`** is true only when the target table already exists *and* the run is not `--full-refresh`. On the first run, the whole model builds.
+3. **The filter** limits the source scan to recent rows, with a two-day lookback.
+
+`{{ this }}` refers to the existing target relation. That is how the model reads its own watermark.
+
+## Why the lookback window is not optional
+
+A perfect watermark model breaks on the first late-arriving record. The export for 1 December arrives on 3 December; the watermark has already advanced past 2 December; those rows are skipped forever.
+
+```sql title="no_lookback_wrong.sql"
+-- WRONG: drops late arrivals permanently
+where e._loaded_at > (select max(_loaded_at) from {{ this }})
+```
+
+Two days of lookback costs almost nothing (the filter is a range scan) and covers late files, restored backups and slow exports. Choose the window from the source's actual lateness, not from habit — and write the reason in `docs/decisions.md`.
+
+> [!warn] Watermark on load time, not business time
+> Filter on `_loaded_at` (when you loaded it), not `scan_start` (when the exam happened). Exams are frequently entered late; business-time watermarks skip them. If you must use business time, use `>=` with a generous window plus an idempotent merge.
+
+## Strategies in Postgres
+
+| Strategy | Behaviour | When |
+| --- | --- | --- |
+| `append` | Insert only, no key matching | Immutable logs where duplicates are impossible |
+| `delete+insert` | Delete rows matching `unique_key`, insert new | Default choice; simple and predictable |
+| `merge` | `MERGE` statement (upsert) | dbt-postgres 1.6+; efficient for narrow updates |
+
+`delete+insert` is the safest default: it is idempotent by construction, and it does not depend on the source's update semantics. `merge` can be faster but requires understanding what happens on partial matches.
+
+**No `unique_key` at all** turns the model into an append-only insert. Only acceptable when every source row is genuinely new — and if you are wrong, duplicates accumulate silently for months.
+
+## Schema drift
+
+A source adds a column. Without a policy, `incremental` inserts into a table whose shape no longer matches, and you get either an error or silently dropped data.
+
+```sql title="on_schema_change.sql"
+{{ config(materialized='incremental', unique_key='accession_id',
+          on_schema_change='sync_all_columns') }}
+```
+
+| Value | Behaviour |
+| --- | --- |
+| `ignore` (default) | Additions are dropped silently — dangerous |
+| `fail` | Fail loudly, forcing a human decision |
+| `append_new_columns` | Add new columns, keep old ones |
+| `sync_all_columns` | Add and drop to match the model |
+
+For a pipeline you own, `sync_all_columns` keeps things moving; for a stable published mart, `fail` is more honest. Either is defensible; `ignore` is how columns disappear for a quarter.
+
+## Testing an incremental model
+
+The tests that matter are different from a full-refresh model:
+
+```sql title="tests/assert_incremental_no_duplicates.sql"
+select accession_id
+from {{ ref('fct_exams') }}
+group by accession_id
+having count(*) > 1
+```
+
+```bash title="terminal"
+# build incremental once, then again, then check counts
+uv run dbt run --select fct_exams
+uv run dbt run --select fct_exams
+uv run dbt test --select fct_exams
+uv run dbt run --select fct_exams --full-refresh   # still passes?
+```
+
+The second run must not change the row count. That is the same idempotency proof as your loader, applied one layer up.
+
+## When *not* to use incremental
+
+- The model is small (under a few million rows). Full rebuilds are simpler and always correct.
+- The source has no reliable append-only signal, so every row looks new.
+- The logic involves window functions across the whole history (running totals, rank over all time). Incremental windows are subtly wrong unless you process the entire window every run — in which case, do not go incremental.
+- You cannot articulate the unique key. Without it, there is no correct merge.
+
+A useful rule: **get the full-refresh model correct and tested first; make it incremental only when the runtime hurts.** Most portfolios need zero incremental models, and one well-argued incremental model is stronger than ten copy-pasted ones.
+
+## Key takeaways
+
+- `is_incremental()` plus a lookback filter plus a `unique_key` — all three or none.
+- Watermark on `_loaded_at`, with a window sized to the source's lateness.
+- `delete+insert` is the predictable default; `append` is only for genuinely immutable logs.
+- Set `on_schema_change` deliberately — the default silently drops new columns.
+- Full refresh first; incremental only when you can explain the key and the window.
+
+=== m08l2 | Snapshots and history | 22
+
+## The gap snapshots fill
+
+Your loader replaces each file's partition. `raw.rooms` therefore contains *current* room attributes only. Yesterday's `display_name` is gone. If a room is renamed and a report slices last quarter by room name, the history has already been rewritten.
+
+Snapshots are dbt's SCD2 implementation: they compare the source to the last captured version and close/open rows as values change.
+
+```sql title="snapshots/dim_room_snapshot.sql"
+{% snapshot dim_room_snapshot %}
+
+{{ config(
+    target_schema='snapshots',
+    unique_key='room_code',
+    strategy='timestamp',
+    updated_at='_loaded_at',
+    hard_deletes='invalidate'
+) }}
+
+select
+    room_code,
+    display_name,
+    scanner_model,
+    is_active,
+    open_time,
+    close_time,
+    _loaded_at
+from {{ source('raw', 'rooms') }}
+
+{% endsnapshot %}
+```
+
+Then:
+
+```bash title="terminal"
+uv run dbt snapshot
+```
+
+dbt adds a surrogate key (`dbt_scd_id`), `dbt_valid_from`, `dbt_valid_to` (NULL while current), and `dbt_updated_at`. Each detected change closes the old row and opens a new one.
+
+## Strategy: timestamp beats check
+
+| Strategy | How it detects change | Use when |
+| --- | --- | --- |
+| `timestamp` | `updated_at` column moved forward | Source provides a reliable update timestamp |
+| `check` | `check_cols` values differ from stored | No timestamp available |
+
+`check` has a subtle failure: if a value changes and reverts between snapshot runs, it is never captured. `timestamp` misses it too, but at least it reflects the source's own notion of change. Prefer `timestamp`.
+
+With `check`, list columns explicitly. If you use `check_cols='all'`, any volatile column (a load timestamp, a hash) creates a new version on every run and your dimension explodes.
+
+## Using the history correctly
+
+```sql title="dim_room.sql"
+select
+    dbt_scd_id                        as room_key,
+    room_code,
+    display_name,
+    scanner_model,
+    is_active,
+    open_time,
+    close_time,
+    dbt_valid_from                    as valid_from,
+    coalesce(dbt_valid_to, '9999-12-31'::timestamptz) as valid_to,
+    dbt_valid_to is null              as is_current
+from {{ ref('dim_room_snapshot') }}
+```
+
+Now the fact table has a choice, and it must be a conscious one:
+
+```sql title="join_history.sql"
+-- as-of join: the room attributes as they were when the exam was scheduled
+left join {{ ref('dim_room') }} r
+       on r.room_code = e.room_code
+      and e.scheduled_start >= r.valid_from
+      and e.scheduled_start <  r.valid_to
+```
+
+```sql title="join_current.sql"
+-- current attributes: right for "which rooms exist now", wrong for historical reporting
+left join {{ ref('dim_room') }} r
+       on r.room_code = e.room_code and r.is_current
+```
+
+Both are correct for different questions. The bug is using the second while believing you did the first.
+
+> [!tip] Pre-compute for performance
+> Range joins are expensive at scale. Resolve `room_key` once in `fct_exams` using the as-of join, store it as a column, and let dashboards use equality joins. Document that the resolution happens at fact-build time.
+
+## Testing SCD2
+
+```sql title="tests/assert_one_current_room_version.sql"
+select room_code
+from {{ ref('dim_room') }}
+where is_current
+group by room_code
+having count(*) > 1
+```
+
+```sql title="tests/assert_no_overlapping_room_versions.sql"
+select a.room_code, a.valid_from, a.valid_to, b.valid_from
+from {{ ref('dim_room') }} a
+join {{ ref('dim_room') }} b
+  on a.room_code = b.room_code
+ and a.room_key <> b.room_key
+ and a.valid_from < b.valid_to
+ and b.valid_from < a.valid_to
+```
+
+The second test is the one that catches hand-rolled SCD2 logic — overlapping validity silently double counts any range join.
+
+## Hard deletes
+
+What if a room disappears from the source entirely? By default, snapshots ignore deletions: the row stays open forever and the dimension claims it still exists.
+
+```sql title="hard_deletes.sql"
+{{ config(hard_deletes='invalidate') }}
+```
+
+With `invalidate`, the current row gets a `dbt_valid_to` set. It does not delete history — correct for a dimension.
+
+## Snapshots versus incremental models
+
+They solve different problems and are often confused:
+
+| | Snapshot | Incremental model |
+| --- | --- | --- |
+| Purpose | Preserve attribute history | Avoid rebuilding a big table |
+| Key question | "What did this look like in March?" | "How do I process only new rows?" |
+| Output | Multiple rows per natural key | One row per key |
+| Runs | Before the dimension that reads it | Wherever the fact lives |
+
+`dbt snapshot` is a separate command. It is not part of `dbt build` — which is a real gotcha: your DAG must run snapshots explicitly, or your history quietly stops updating.
+
+## Key takeaways
+
+- Snapshots implement SCD2; they are how current-state sources keep history.
+- Prefer the `timestamp` strategy; with `check`, list only meaningful columns.
+- Join facts to the version valid at event time, or state clearly that you use current attributes.
+- Test one-current-row and non-overlapping intervals.
+- `dbt snapshot` is a separate command — schedule it.
+
+=== m08l3 | Jinja, macros, packages | 24
+
+## Jinja is a templating language, not a programming language
+
+dbt renders your SQL through Jinja before sending it to the database. Three constructs cover 95% of real projects:
+
+```sql title="jinja_basics.sql"
+{% set reporting_start = "'2025-01-01'" %}
+
+select *
+from {{ ref('stg_exams') }}
+where scheduled_start >= {{ reporting_start }}::date
+{% if target.name == 'prod' %}
+  and status <> 'test'
+{% endif %}
+```
+
+```sql title="loop.sql"
+select
+    room_code
+    {% for metric in ['completed', 'cancelled', 'no_show'] %}
+    , count(*) filter (where status = '{{ metric }}') as {{ metric }}_count
+    {% endfor %}
+from {{ ref('stg_exams') }}
+group by room_code
+```
+
+```sql title="macro_call.sql"
+select {{ cents_to_dollars('amount_cents') }} as amount
+from {{ ref('stg_charges') }}
+```
+
+Rules of thumb: keep Jinja shallow, prefer explicit SQL over clever loops, and never generate a model whose compiled output you could not read.
+
+## Macros
+
+```sql title="macros/percentile.sql"
+{% macro pctl(column, p, partition_by=None) %}
+    round(
+        percentile_cont({{ p }}) within group (order by {{ column }})::numeric,
+        1
+    )
+    {% if partition_by %} over (partition by {{ partition_by }}) {% endif %}
+{% endmacro %}
+```
+
+```sql title="usage.sql"
+select protocol,
+       {{ pctl('duration_minutes', 0.9) }} as p90_minutes
+from {{ ref('fct_exams') }}
+group by protocol
+```
+
+A macro is worth writing when the same expression appears in three models and the definition must stay identical. It is not worth writing to save typing once.
+
+### A macro with real value: the as-of join
+
+```sql title="macros/as_of_join.sql"
+{% macro as_of_join(fact_alias, dim_name, natural_key, ts_column) %}
+left join {{ ref(dim_name) }} {{ dim_name }}
+       on {{ dim_name }}.{{ natural_key }} = {{ fact_alias }}.{{ natural_key }}
+      and {{ fact_alias }}.{{ ts_column }} >= {{ dim_name }}.valid_from
+      and {{ fact_alias }}.{{ ts_column }} <  {{ dim_name }}.valid_to
+{% endmacro %}
+```
+
+Now every fact resolves dimensions identically, and a fix to the boundary condition propagates everywhere at once.
+
+## Macros that read the graph
+
+```sql title="macros/audit.sql"
+{% macro audit_row_count(model) %}
+    select '{{ model }}' as model, count(*) as row_count
+    from {{ ref(model) }}
+{% endmacro %}
+```
+
+```sql title="models/audit/model_row_counts.sql"
+{% set models = ['stg_exams', 'fct_exams', 'dim_room'] %}
+{% for m in models %}
+    {{ audit_row_count(m) }}
+    {% if not loop.last %}union all{% endif %}
+{% endfor %}
+```
+
+This is the pattern behind dbt packages that generate tests, docs and freshness checks across a whole project. Useful, and worth reading rather than writing on day one.
+
+## Packages
+
+```yaml title="packages.yml"
+packages:
+  - package: dbt-labs/dbt_utils
+    version: [">=1.1.0", "<2.0.0"]
+```
+
+```bash title="terminal"
+uv run dbt deps
+```
+
+Useful dbt_utils macros:
+
+```sql title="dbt_utils_examples.sql"
+select
+    {{ dbt_utils.generate_surrogate_key(['room_code', 'display_name']) }} as room_key,
+    {{ dbt_utils.star(from=ref('stg_exams'), except=['_loaded_at', '_source_file']) }}
+from {{ ref('stg_exams') }}
+```
+
+`generate_surrogate_key` gives you a portable hash key across warehouses — the reason many teams use it instead of hand-written `md5(...)`.
+
+Pin the version range and commit `dependencies.yml`/`packages.yml`. An unpinned package can change test behaviour between builds, which is exactly the class of surprise lockfiles exist to prevent.
+
+## Exposures: extend lineage to the dashboard
+
+```yaml title="models/marts/_exposures.yml"
+version: 2
+
+exposures:
+  - name: mri_operations_dashboard
+    type: dashboard
+    maturity: high
+    url: http://localhost:3000/dashboard/1-mri-operations
+    description: "Daily operations dashboard used by the imaging manager at 07:00."
+    depends_on:
+      - ref('mart_room_daily')
+      - ref('mart_noshow_rate')
+      - ref('mart_protocol_durations')
+    owner:
+      name: You
+      email: you@example.com
+```
+
+Two payoffs: the lineage graph now shows the dashboard as a node (so impact analysis includes it), and `dbt ls --select +mri_operations_dashboard` tells you everything that feeds it.
+
+## Model contracts
+
+```yaml title="contract.yml"
+models:
+  - name: dim_protocol
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: protocol_key
+        data_type: text
+        constraints:
+          - type: not_null
+      - name: protocol_name
+        data_type: text
+      - name: modality
+        data_type: text
+```
+
+With `enforced: true`, dbt fails the build if the model's output does not match the declared columns and types. That converts "someone renamed a column and the dashboard broke" into "the PR fails CI".
+
+Contracts are heavier to maintain (every column needs `data_type`) and worth it for a small number of published interfaces: the marts other teams consume.
+
+## Jinja you should not write
+
+- Macros with more than two levels of `{% if %}` — write two models instead.
+- Loops generating dozens of models; dbt will build them, you will not be able to debug them.
+- `run_query()` inside models for control flow. It makes builds slow and ordering fragile (use it only in `on-run-start` style hooks, if at all).
+- Logic that hides the SQL from `dbt compile`. If you cannot read the compiled output, you cannot debug it at 5 a.m.
+
+## Key takeaways
+
+- Jinja: `{{ }}` to output, `{% %}` to control, `{% set %}` to name values.
+- Write macros when a definition must stay consistent across models, not to save keystrokes.
+- Pin package versions; `dbt deps` installs them.
+- Exposures connect models to dashboards, closing the lineage loop.
+- Contracts convert schema drift into a failing build.
+
+=== m08l4 | Lab: build the marts | 50
+
+## Goal
+
+Ship the four consumer-facing marts, an incremental fact table, a room snapshot, and exposures — then verify the numbers by hand against the raw data.
+
+> [!lab] Time and output
+> 90 minutes. Output: `fct_exams`, `mart_room_daily`, `mart_protocol_durations`, `mart_noshow_rate`, `dim_room` with SCD2 history, and a passing `dbt build`.
+
+## Step 1 — The fact table
+
+```sql title="models/marts/fct_exams.sql"
+{{ config(
+    materialized='incremental',
+    unique_key='accession_id',
+    incremental_strategy='delete+insert',
+    on_schema_change='sync_all_columns'
+) }}
+
+select
+    e.accession_id,
+    e.patient_id,
+    r.room_key,
+    p.protocol_key,
+    d.date_key                                   as scheduled_date_key,
+    (e.scan_start at time zone 'America/New_York')::date as scan_date,
+    e.scheduled_start,
+    e.scan_start,
+    e.scan_end,
+    e.duration_minutes,
+    e.status,
+    (e.status = 'completed')                     as is_completed,
+    (e.status = 'no_show')                       as is_no_show,
+    (e.status = 'cancelled')                     as is_cancelled,
+    e.used_contrast,
+    1                                            as exam_count,
+    e._loaded_at
+from {{ ref('stg_exams') }} e
+left join {{ ref('dim_room') }} r
+       on r.room_code = e.room_code and r.is_current
+left join {{ ref('dim_protocol') }} p
+       on p.protocol_name = e.protocol
+left join {{ ref('dim_date') }} d
+       on d.date_day = (e.scheduled_start at time zone 'America/New_York')::date
+
+{% if is_incremental() %}
+where e._loaded_at > (select coalesce(max(_loaded_at), '1970-01-01'::timestamptz) - interval '2 days' from {{ this }})
+{% endif %}
+```
+
+Two deliberate choices to be able to defend: cancelled and no-show exams are **included** (they are demand that did not produce an exam), and `exam_count = 1` makes `sum()` equivalent to `count(*)` downstream.
+
+## Step 2 — Room-day mart
+
+```sql title="models/marts/mart_room_daily.sql"
+{{ config(materialized='table') }}
+
+with days as (
+    select date_key, date_day, is_weekend
+    from {{ ref('dim_date') }}
+    where date_day between date '2026-01-01' and date '2026-10-31'
+),
+
+rooms as (
+    select room_key, room_code, open_time, close_time, is_active
+    from {{ ref('dim_room') }} where is_current
+),
+
+daily as (
+    select
+        f.room_key,
+        f.scan_date                                as date_day,
+        count(*) filter (where f.is_completed)      as completed_exams,
+        count(*) filter (where f.is_no_show)        as no_shows,
+        count(*) filter (where f.is_cancelled)      as cancellations,
+        sum(f.duration_minutes) filter (where f.is_completed) as used_minutes
+    from {{ ref('fct_exams') }} f
+    where f.scan_date is not null
+    group by 1, 2
+)
+
+select
+    r.room_key,
+    d.date_key,
+    d.date_day,
+    r.room_code,
+    coalesce(x.completed_exams, 0)                                   as completed_exams,
+    coalesce(x.no_shows, 0)                                          as no_shows,
+    coalesce(x.cancellations, 0)                                     as cancellations,
+    round(coalesce(x.used_minutes, 0)::numeric, 1)                   as used_minutes,
+    round((extract(epoch from (r.close_time - r.open_time)) / 60)::numeric, 0) as available_minutes,
+    round(100.0 * coalesce(x.used_minutes, 0)
+          / nullif(extract(epoch from (r.close_time - r.open_time)) / 60, 0), 1) as utilisation_pct
+from rooms r
+cross join days d
+left join daily x on x.room_key = r.room_key and x.date_day = d.date_day
+where r.is_active and not d.is_weekend
+```
+
+This is a periodic snapshot: one row per room per weekday, with zeros made explicit by the cross join plus `coalesce`. Note `nullif` on the denominator — the ratio pattern from Module 3, now in production.
+
+## Step 3 — Protocol durations and no-show rate
+
+```sql title="models/marts/mart_protocol_durations.sql"
+{{ config(materialized='table') }}
+
+select
+    p.modality,
+    p.protocol_name,
+    date_trunc('month', f.scan_start)::date                                        as month_start,
+    count(*)                                                                        as completed_exams,
+    round(percentile_cont(0.5) within group (order by f.duration_minutes)::numeric, 1) as p50_minutes,
+    round(percentile_cont(0.9) within group (order by f.duration_minutes)::numeric, 1) as p90_minutes,
+    round(avg(f.duration_minutes)::numeric, 1)                                      as avg_minutes,
+    round(max(f.duration_minutes)::numeric, 1)                                      as max_minutes
+from {{ ref('fct_exams') }} f
+join {{ ref('dim_protocol') }} p using (protocol_key)
+where f.is_completed
+  and f.duration_minutes is not null
+  and f.duration_minutes > 0
+group by 1, 2, 3
+```
+
+```sql title="models/marts/mart_noshow_rate.sql"
+{{ config(materialized='table') }}
+
+with base as (
+    select
+        date_trunc('month', scheduled_start)::date as month_start,
+        case when p.modality = 'MRI' then 'MRI' else p.modality end as modality,
+        count(*) filter (where is_completed) as completed,
+        count(*) filter (where is_no_show)   as no_shows,
+        count(*) filter (where is_cancelled) as cancellations
+    from {{ ref('fct_exams') }} f
+    left join {{ ref('dim_protocol') }} p using (protocol_key)
+    where status in ('completed', 'no_show', 'cancelled')
+    group by 1, 2
+)
+select
+    month_start,
+    modality,
+    completed,
+    no_shows,
+    cancellations,
+    completed + no_shows + cancellations                                        as booked,
+    round(100.0 * no_shows / nullif(completed + no_shows + cancellations, 0), 2) as noshow_pct,
+    round(100.0 * cancellations / nullif(completed + no_shows + cancellations, 0), 2) as cancel_pct
+from base
+```
+
+## Step 4 — Snapshot the room dimension
+
+```sql title="snapshots/dim_room_snapshot.sql"
+{% snapshot dim_room_snapshot %}
+{{ config(
+    target_schema='snapshots',
+    unique_key='room_code',
+    strategy='timestamp',
+    updated_at='_loaded_at',
+    hard_deletes='invalidate'
+) }}
+select room_code, display_name, scanner_model, is_active, open_time, close_time, _loaded_at
+from {{ source('raw', 'rooms') }}
+{% endsnapshot %}
+```
+
+```bash title="terminal"
+uv run dbt snapshot
+uv run dbt build
+```
+
+## Step 5 — Verify by hand
+
+Never trust a mart you have not spot-checked.
+
+```sql title="psql"
+-- 1. fact grain
+select count(*) as rows, count(distinct accession_id) as distinct_ids from marts.fct_exams;
+
+-- 2. completed count matches staging
+select count(*) from marts.fct_exams where is_completed;
+select count(*) from staging.stg_exams where status = 'completed';
+
+-- 3. utilisation sanity (must be 0-100)
+select min(utilisation_pct), max(utilisation_pct) from marts.mart_room_daily;
+
+-- 4. rates between 0 and 100
+select min(noshow_pct), max(noshow_pct) from marts.mart_noshow_rate;
+
+-- 5. no orphan dimensions
+select count(*) from marts.fct_exams where room_key is null;
+```
+
+If check 5 returns a number, your `dim_room` is missing room codes that exist in the fact — exactly what the `relationships` test should catch. Add it.
+
+## Step 6 — Tests and exposures
+
+```yaml title="models/marts/_marts.yml (additions)"
+models:
+  - name: fct_exams
+    columns:
+      - name: accession_id
+        data_tests: [unique, not_null]
+      - name: room_key
+        data_tests:
+          - relationships:
+              to: ref('dim_room')
+              field: room_key
+              config:
+                severity: warn
+  - name: mart_room_daily
+    columns:
+      - name: utilisation_pct
+        data_tests:
+          - not_null  # combined with the singular range test below
+```
+
+```sql title="tests/assert_utilisation_in_range.sql"
+select *
+from {{ ref('mart_room_daily') }}
+where utilisation_pct < 0 or utilisation_pct > 120
+```
+
+The 120% ceiling is deliberate: brief overruns happen, and a hard 100 limit would fail the build for a legitimate edge case. Write the threshold you can defend.
+
+## Prove it
+
+- [ ] `dbt build` passes; `fct_exams` is incremental and a second run does not change the row count
+- [ ] `dim_room` has `valid_from`, `valid_to` and exactly one `is_current` row per room
+- [ ] Spot checks 1–5 return the expected answers
+- [ ] Utilisation and no-show rates are within bounds
+- [ ] Exposures are declared and visible in the lineage graph
+- [ ] `dbt docs generate` shows every table with a grain description
+
+> [!tip] The proof that matters
+> Run `dbt build` twice and compare a checksum of the marts. "My marts are idempotent" plus the checksum is a claim a hiring manager can trust — and it takes you four lines to produce.

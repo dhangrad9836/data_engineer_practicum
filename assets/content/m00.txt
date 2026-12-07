@@ -1,0 +1,305 @@
+=== m00l1 | What data engineers actually do | 18
+
+## The one-sentence version
+
+A data engineer builds and operates the systems that turn messy operational data into clean, trustworthy tables that other people can query. Everything else — the tools, the cloud, the meetings — is in service of that sentence.
+
+You already do a version of this. In an MRI suite, you take a raw input (a patient, a protocol, a scanner that needs a daily quality check), apply a repeatable process, and produce something another human can act on: a diagnostic image, a schedule that actually fits. The difference is that a data engineer's "patient" is a data pipeline, and correctness is measured in rows instead of images.
+
+## The role sits between three neighbours
+
+| Role | Owns | Typical question |
+| --- | --- | --- |
+| Data analyst | Interpretation and presentation | "Why did no-shows rise in March?" |
+| **Data engineer** | **Movement, storage, modelling, reliability** | **"Is that number correct, and will it be there at 7 a.m.?"** |
+| Data scientist | Prediction and experimentation | "Can we forecast Tuesday's volume?" |
+| Platform / infra engineer | Compute, network, clusters, identity | "Why is the cluster out of memory?" |
+
+The boundaries blur in small teams — many "data engineers" also build dashboards, and many "analytics engineers" own the whole warehouse. That is normal, and it is good news for you: the role you are training for is often titled **Data Engineer**, **Analytics Engineer**, **BI Engineer** or **Data Platform Engineer**.
+
+## What the week actually looks like
+
+A realistic mid-level week, from people who do the job:
+
+- **Monday:** a stakeholder says a dashboard shows zero exams on Sundays. You trace it: an inner join to a date dimension dropped days with no activity. You fix the model, add a row-count test, and write three lines in the incident log.
+- **Tuesday:** an upstream API changed a field from `room` to `room_code`. Your loader fails loudly at 05:00, Airflow retries twice, then alerts Slack. You patch the mapping, backfill two days, confirm the dashboard recovers.
+- **Wednesday:** you review a colleague's pull request that adds an incremental model. The `unique_key` is right but the filter has no lookback window, so late-arriving records would be dropped. You leave a comment with the fix.
+- **Thursday:** you spend two hours in a meeting defining what "scanner utilisation" means — in-use minutes over available minutes, excluding planned maintenance. This is engineering work, even though no code is written.
+- **Friday:** you look at warehouse cost, notice a model rebuilt hourly that nobody queries, and change its schedule.
+
+Notice how little of that is "writing new pipelines from scratch". The job is mostly **maintenance, correctness, and making the next change cheap**. Interviews test for exactly that judgement.
+
+## The three competencies that actually get hired
+
+1. **SQL and data modelling.** Not trivia — the ability to choose a grain and defend it, and to write a query that does not double count.
+2. **Reliable code.** Python that handles failure, Git discipline, tests, configuration instead of hard-coded paths.
+3. **Operational thinking.** What happens when the source is late, the credentials expire, the volume triples, or the job runs twice.
+
+Tool names are how job ads filter. The three competencies are what the interview actually probes.
+
+## Why your background is an advantage
+
+Healthcare data is one of the hardest domains in the industry: identifiers everywhere, strict privacy rules, operational metrics that clinicians argue about, and sources that were never designed to be joined. You have spent years inside that world. Most career-changers have to be taught what a no-show costs a department or why "average scan time" is a misleading metric. You already know.
+
+The gap is purely on the systems side. Close it deliberately, and do not apologise for the clinical half in interviews — use it.
+
+> [!tip] Do this before the next lesson
+> Open three job postings for "data engineer" in healthcare or health-tech. Copy every repeated noun into a note. You will see the words *pipeline*, *warehouse*, *orchestration*, *dbt or SQL transformation*, *Airflow*, *modelling*, *quality*. By the end of this course, every one of those words will be something you have built.
+
+## Key takeaways
+
+- The job is building and *operating* the path from raw source to trustworthy table.
+- Most of the work is correctness and maintainability, not greenfield development.
+- Interviews test modelling judgement, code reliability and operational thinking — in that order of emphasis.
+- Your clinical domain knowledge is a differentiator, not a liability.
+
+=== m00l2 | The capstone: one pipeline, end to end | 20
+
+## The project
+
+**IODP — Imaging Operations Data Platform.** A daily pipeline that ingests operational exports from an MRI department, models them into a star schema, tests them, and publishes a dashboard that answers four questions an imaging manager actually asks:
+
+1. How many exams did we complete each day, and how does that compare to booked demand?
+2. Which rooms and protocols are running long, and by how much at the tail (p90, not average)?
+3. What is our no-show and cancellation rate, and is it trending?
+4. How much scanner time is actually used versus available?
+
+No patient images. No names. Every identifier is synthetic. This is *operations* data, which is exactly what hospital analytics teams build first — and it lets you work with realistic healthcare shape without touching PHI.
+
+## The sources you will generate
+
+You write the generator yourself in Module 4 (that is the lab), with a fixed random seed so results are reproducible.
+
+| Source | Shape | What it gives you |
+| --- | --- | --- |
+| `exams.csv` | ~240,000 rows | One row per scheduled exam: accession id, hashed patient id, modality, body part, protocol, room, technologist, scheduled and actual times, status, contrast flag |
+| `scanner_events.jsonl` | ~50,000 rows | One JSON object per scanner event: timestamp, room, event type, sequence count, helium level |
+| `staffing.csv` | ~3,000 rows | Technologist shifts: date, technologist, room, shift start/end |
+| `no_shows.csv` | ~8,000 rows | Cancellation and no-show log with reason codes |
+
+The deliberate messiness is the point: duplicate accession numbers, a handful of negative durations, timestamps in two time zones, missing room assignments for one weekend, and status codes that change spelling halfway through. Your pipeline must handle all of it explicitly rather than crash.
+
+## Architecture you will build
+
+```
+Sources (CSV / JSONL)
+      │  Python loader, checksummed, idempotent
+      ▼
+raw.*            immutable landings + load metadata
+      │  dbt staging: cast, rename, dedupe, standardise
+      ▼
+staging.*        1 model per source
+      │  dbt marts: facts, dimensions, aggregates
+      ▼
+marts.*          fct_exams, dim_room, dim_protocol, dim_date,
+                 mart_throughput_daily, mart_noshow_rate,
+                 mart_protocol_durations, mart_room_utilisation
+      │
+      ▼
+Metabase dashboard  ── orchestrated by Airflow, tested by dbt, shipped by CI
+```
+
+## The repository you are aiming at
+
+```
+iodp/
+├── README.md
+├── docker-compose.yml
+├── Makefile
+├── .env.example
+├── .github/workflows/ci.yml
+├── ingestion/
+│   ├── pyproject.toml
+│   ├── uv.lock
+│   ├── src/iodp_ingest/
+│   │   ├── config.py
+│   │   ├── load.py
+│   │   └── generate.py
+│   └── tests/test_load.py
+├── dbt/
+│   ├── dbt_project.yml
+│   ├── profiles.yml.example
+│   ├── models/staging/
+│   ├── models/marts/
+│   └── tests/
+├── airflow/
+│   └── dags/iodp_daily.py
+└── docs/
+    ├── data_model.md
+    ├── runbook.md
+    └── decisions.md
+```
+
+Empty folders are fine at the start. You will fill them in order, and by Module 13 every path above exists and works.
+
+## What "done" means
+
+The capstone is complete when all of these are true:
+
+- [ ] One command (`make up && make pipeline`) takes a clean machine to a populated dashboard
+- [ ] Re-running the pipeline changes nothing (idempotency proof: row counts identical)
+- [ ] `dbt build` passes, including a test that would have caught a real bug you fixed
+- [ ] Airflow shows a successful daily run with visible task dependencies
+- [ ] The dashboard answers the four questions with sane numbers you can explain
+- [ ] The README explains the architecture, the data model and the trade-offs
+- [ ] The data model document states the grain of every table
+- [ ] A stranger can read `docs/runbook.md` and know what to do when a task fails
+
+That list is also your interview script. Each line is a story with a specific detail in it.
+
+> [!note] Why a capstone and not ten mini-projects
+> Tutorials teach tools separately. Real work is one system where the tools touch each other: the loader's output shape decides the dbt sources; the dbt models decide what the DAG runs and what the dashboard can query. Building one complete thing is the fastest way to develop judgement, and it is the only thing a hiring manager can actually evaluate.
+
+## Key takeaways
+
+- One project, four operational questions, four messy sources.
+- Raw → staging → marts, orchestrated, tested, documented.
+- "Done" is defined by reproducibility and explanation, not by code existing.
+
+=== m00l3 | Set up your workstation | 35
+
+## What you are installing
+
+| Tool | Why | Check it works |
+| --- | --- | --- |
+| Git | Version control | `git --version` |
+| Python 3.11+ (3.12 ideal) | Ingestion, generators, tests | `python --version` |
+| uv | Dependency and project management | `uv --version` |
+| Docker Desktop | Postgres, Airflow, Metabase locally | `docker run hello-world` |
+| VS Code | Editor with SQL and Python support | opens a folder |
+| DBeaver or pgAdmin (optional) | GUI for the database | connects to localhost:5432 |
+
+On Windows, run commands in **Git Bash** (installed with Git for Windows), not cmd.exe. Every command in this course is written for bash.
+
+## Step 1 — Git
+
+Windows: install from [git-scm.com](https://git-scm.com/download/win) and accept the default option that adds Git Bash.
+
+```bash title="terminal"
+git --version
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+git config --global init.defaultBranch main
+```
+
+Set the email to the one you use on GitHub, or your commits will not link to your profile.
+
+## Step 2 — Python and uv
+
+Install Python 3.12 from [python.org](https://www.python.org/downloads/) (Windows: tick "Add python.exe to PATH"). Then install uv, which manages virtual environments and lockfiles far more reliably than manual `venv` + `pip`:
+
+```bash title="terminal"
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Windows (Git Bash)
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# or, if you already have pip and prefer that route
+pip install uv
+```
+
+Verify:
+
+```bash title="terminal"
+python --version
+uv --version
+```
+
+If `uv` is "command not found" right after installing, close and reopen the terminal so the PATH update is picked up.
+
+## Step 3 — Docker
+
+Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) for your OS. On Windows it will offer to install WSL 2 — accept, because Docker on Windows runs Linux containers through WSL 2.
+
+Then, with Docker Desktop running:
+
+```bash title="terminal"
+docker run --rm hello-world
+docker --version
+docker compose version
+```
+
+`hello-world` prints a success message and exits. If it hangs, Docker Desktop is probably still starting — check the whale icon in your tray.
+
+> [!warn] Corporate laptops
+> Hospital-issued machines often block Docker or WSL. Do not fight IT for this course. Either use a personal computer, or use the DuckDB fallback below. The concepts all transfer; only the connection string changes.
+
+## Step 4 — Start your warehouse
+
+Create a scratch folder and a compose file. You will reuse this file in the capstone, extended with Airflow and Metabase.
+
+```yaml title="docker-compose.yml"
+services:
+  postgres:
+    image: postgres:16
+    container_name: iodp-postgres
+    environment:
+      POSTGRES_USER: iodp
+      POSTGRES_PASSWORD: iodp
+      POSTGRES_DB: warehouse
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iodp -d warehouse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
+```
+
+```bash title="terminal"
+docker compose up -d
+docker compose ps
+docker compose exec postgres psql -U iodp -d warehouse -c "select version();"
+```
+
+You should see the Postgres version banner. Take a moment to notice what happened: nothing was installed into your operating system. The database lives in a container and its data in a named volume, `pgdata`. `docker compose down` stops it; `docker compose down -v` deletes the data too.
+
+## Step 5 — Make a first table
+
+```sql title="psql"
+create schema if not exists sandbox;
+
+create table sandbox.hello (
+  id      integer primary key,
+  note    text not null,
+  created timestamptz default now()
+);
+
+insert into sandbox.hello (id, note) values (1, 'first row');
+select * from sandbox.hello;
+```
+
+Then quit with `\q`. If that worked, your toolchain is ready and every later lab will run.
+
+## Step 6 — Editor setup
+
+In VS Code install: **Python**, **SQLTools** (or **PostgreSQL** by Microsoft), and **Even Better TOML** if you edit `pyproject.toml` often. Set the Python interpreter to the one uv creates inside your project — `uv run` handles this automatically, so you rarely need to think about it.
+
+## Fallback path: no Docker
+
+If containers are unavailable, install DuckDB and use it for the analytical work:
+
+```bash title="terminal"
+uv tool install duckdb-cli   # or: pip install duckdb
+duckdb mydb.duckdb
+```
+
+DuckDB speaks almost all of the Postgres SQL you will write here, reads CSV and Parquet directly, and needs no server. Where a lab says "run this in psql", you can run it in `duckdb` with minor syntax changes. What you lose is realistically simulating Airflow and Metabase against a networked database — for those two modules you will follow along and read the output, rather than running it yourself.
+
+## Setup checklist
+
+- [ ] `git --version` works and your name and email are configured
+- [ ] `python --version` and `uv --version` both work
+- [ ] `docker run --rm hello-world` prints its success message
+- [ ] Postgres container is healthy and `select version();` returns a banner
+- [ ] You created and queried `sandbox.hello`
+- [ ] You know how to stop everything with `docker compose down`
+
+> [!tip] Keep a setup note
+> Write down the exact commands that worked on your machine, including any workarounds. Six weeks from now, after a laptop reset or on a new machine, that note saves an evening — and it is the first draft of your capstone README.

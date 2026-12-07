@@ -1,0 +1,1057 @@
+=== m04l1 | Project setup with uv | 20
+
+## Why not just pip install
+
+You know `python -m venv .venv` and `pip install pandas`. It works, until it does not: no lockfile, slow resolution, three projects with three conflicting versions, and an accidental global install that breaks something else. Real pipelines are installed by a scheduler on a machine you have never seen, from a lockfile.
+
+`uv` handles Python versions, virtual environments, dependency resolution, lockfiles and tool execution in one binary. It is fast (`pip` users notice immediately) and it is what this course uses.
+
+## Create the project
+
+```bash title="terminal"
+cd ~/projects/iodp
+mkdir -p ingestion && cd ingestion
+uv init --package --name iodp-ingest --python 3.12
+```
+
+You get:
+
+```
+ingestion/
+├── pyproject.toml
+├── .python-version
+├── README.md
+└── src/
+    └── iodp_ingest/
+        └── __init__.py
+```
+
+The `src/` layout matters: it forces you to import your package the way an installed consumer would, so a missing file fails here rather than in production.
+
+## pyproject.toml is the source of truth
+
+```toml title="ingestion/pyproject.toml"
+[project]
+name = "iodp-ingest"
+version = "0.1.0"
+description = "Ingestion jobs for the Imaging Operations Data Platform"
+requires-python = ">=3.12"
+dependencies = [
+    "psycopg[binary]>=3.2",
+    "pandas>=2.2",
+    "pyarrow>=17",
+    "python-dotenv>=1.0",
+    "requests>=2.32",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.7",
+]
+
+[project.scripts]
+iodp-generate = "iodp_ingest.generate:main"
+iodp-load = "iodp_ingest.load:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+```
+
+Then:
+
+```bash title="terminal"
+uv sync                 # create .venv, resolve, write uv.lock
+uv add tenacity         # add a dependency correctly
+uv add --dev pytest-cov # dev-only dependency
+uv run python -c "import pandas; print(pandas.__version__)"
+```
+
+`uv sync` is what CI and Docker will run. `uv.lock` is committed. `.venv/` is not.
+
+## Two rules that prevent 90% of environment pain
+
+1. **Never activate a virtual environment manually.** Use `uv run <command>`; it resolves the right interpreter automatically. This also means scripts must not assume an activated shell.
+2. **Never install with global pip.** If a tutorial says `pip install x`, run `uv add x` instead, or `uv tool install x` for a CLI you want globally.
+
+## A command-line entry point you can schedule
+
+```python title="ingestion/src/iodp_ingest/cli_demo.py"
+from __future__ import annotations
+
+import argparse
+import logging
+
+
+def configure_logging(level: str = "INFO") -> None:
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s :: %(message)s",
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="iodp-demo", description="Demo CLI entry point")
+    p.add_argument("--rows", type=int, default=1000, help="how many rows to invent")
+    p.add_argument("--log-level", default="INFO")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    configure_logging(args.log_level)
+    log = logging.getLogger("iodp.demo")
+    log.info("starting with rows=%s", args.rows)
+    if args.rows <= 0:
+        log.error("rows must be positive")
+        return 2
+    log.info("would generate %s rows", args.rows)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+Two things to notice: `main()` **returns** an exit code and the `__main__` block raises `SystemExit` with it, and logging is configured once at the boundary. That is the pattern every job in this course follows, because Airflow and Docker inspect exit codes.
+
+```bash title="terminal"
+uv run python -m iodp_ingest.cli_demo --rows 50
+uv run iodp-generate --help      # once the script entry point exists
+echo $?                          # 0
+```
+
+## What to commit
+
+```gitignore
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+```
+
+Commit: `pyproject.toml`, `uv.lock`, `.python-version`, source, tests. The lockfile is not noise; it is the reproducibility guarantee.
+
+## Key takeaways
+
+- `pyproject.toml` declares, `uv.lock` pins; both are committed.
+- `uv run` replaces manual activation, in your terminal and in CI.
+- Use a `src/` layout and a `main()` that returns an exit code.
+- Add dependencies with `uv add`, never by hand-editing then hoping.
+
+=== m04l2 | Types, functions, errors, logging | 26
+
+## Why type hints in a data pipeline
+
+Types are executable documentation. They do not change runtime behaviour, but they catch the class of bug you cannot see in review: passing a string where a datetime belongs, returning `None` from a function whose caller assumes a dict.
+
+```python title="typed.py"
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ExamRow:
+    accession_id: str
+    room: str | None
+    scan_start: datetime | None
+    scan_end: datetime | None
+    status: str
+
+    @property
+    def duration_minutes(self) -> float | None:
+        if self.scan_start is None or self.scan_end is None:
+            return None
+        return (self.scan_end - self.scan_start).total_seconds() / 60
+```
+
+`frozen=True` makes instances immutable — appropriate for a row of source data. `str | None` documents the NULL cases you discovered in SQL. The property encodes the rule "duration is undefined unless both timestamps exist" in one place instead of six.
+
+`from __future__ import annotations` makes annotations lazy, so `list[str]` and forward references work without surprises on older interpreters.
+
+## Functions with clear boundaries
+
+Good pipeline functions share three properties: one job, explicit inputs, explicit outputs. No global state, no hidden file paths.
+
+```python title="load_utils.py"
+from __future__ import annotations
+
+import hashlib
+import logging
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+
+def sha256_of(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def already_loaded(path: Path, checksum: str, ledger: Path) -> bool:
+    """True if this exact file content has been recorded as loaded."""
+    if not ledger.exists():
+        return False
+    for line in ledger.read_text().splitlines():
+        recorded_path, recorded_sum = line.split("\t")
+        if recorded_path == str(path) and recorded_sum == checksum:
+            return True
+    return False
+
+
+def append_ledger(path: Path, checksum: str, ledger: Path) -> None:
+    with ledger.open("a") as fh:
+        fh.write(f"{path}\t{checksum}\n")
+    log.info("recorded %s in ledger", path.name)
+```
+
+Each function is testable without a database, a network, or a working directory. That is not an accident: it is the design goal.
+
+> [!tip] Prefer many small functions
+> A 200-line `main()` is untestable and unretryable. Five 30-line functions can each be tested, reused and reasoned about. The pipeline's structure should mirror the steps you would describe to a colleague.
+
+## Errors: fail loudly, fail specifically
+
+```python title="errors.py"
+class PipelineError(Exception):
+    """Base class for expected pipeline failures."""
+
+
+class SourceMissing(PipelineError):
+    def __init__(self, path: str) -> None:
+        super().__init__(f"source file not found: {path}")
+        self.path = path
+
+
+class RowRejected(PipelineError):
+    def __init__(self, row_number: int, reason: str) -> None:
+        super().__init__(f"row {row_number}: {reason}")
+        self.row_number = row_number
+        self.reason = reason
+```
+
+Rules that matter:
+
+- **Do not swallow exceptions.** `except Exception: pass` is how pipelines "succeed" while writing nothing.
+- **Re-raise with context**: `raise SourceMissing(str(path)) from err` keeps the original traceback chain.
+- **Distinguish expected from unexpected.** A missing file is expected and should produce a clean message; a `KeyError` is a bug and should produce a traceback.
+- **Never return exit code 0 on failure.** That is the difference between an alert and a silent outage.
+
+```python title="fail_properly.py"
+try:
+    rows = read_exams(path)
+except FileNotFoundError as err:
+    raise SourceMissing(str(path)) from err
+```
+
+## Logging: the only way to debug a scheduled job
+
+```python title="logging_setup.py"
+import logging
+import sys
+
+def configure(level: str = "INFO") -> None:
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)-8s %(name)s :: %(message)s",
+        stream=sys.stdout,     # containers collect stdout
+        force=True,
+    )
+```
+
+```python title="usage.py"
+log = logging.getLogger(__name__)
+log.info("loading %s rows from %s", len(rows), path.name)
+log.warning("dropped %s rows with invalid duration", dropped)
+log.error("load failed: %s", err)
+```
+
+Guidance:
+
+| Level | Use |
+| --- | --- |
+| DEBUG | Per-row detail you would only enable locally |
+| INFO | Milestones: started, rows read, rows written, finished |
+| WARNING | Recoverable anomaly: dropped rows, fallback used |
+| ERROR | The run failed or a step is unusable |
+
+Use lazy formatting (`log.info("rows %s", n)`, not f-strings) so the message is not built when the level is filtered. Log **counts**, not rows: a million INFO lines is not observability.
+
+## Exit codes and retries belong together
+
+```python title="main.py"
+def main() -> int:
+    configure()
+    try:
+        run()
+    except PipelineError as err:
+        log.error("pipeline failed: %s", err)
+        return 1
+    except Exception:
+        log.exception("unexpected failure")   # includes traceback
+        return 1
+    return 0
+```
+
+Airflow sees exit code 1 and applies the retry policy you configured. If a failure is permanent (the file does not exist), retrying is pointless — raise a distinct exception and let the DAG mark the task failed without retries, or fail fast with a clear message.
+
+## Key takeaways
+
+- Type hints plus dataclasses make NULL and shape assumptions visible.
+- Small, pure-ish functions are testable; giant `main()` functions are not.
+- Raise specific exceptions, chain them, and never exit 0 on failure.
+- Log to stdout with levels, and log counts rather than rows.
+
+=== m04l3 | CSV, JSONL, and Parquet | 24
+
+## The three formats you will actually use
+
+| Format | Good for | Watch out for |
+| --- | --- | --- |
+| CSV | Source exports, interchange, humans | No types, no nesting, quoting bugs, no schema |
+| JSONL | API payloads, event streams, nested records | Verbose, no schema, needs line-by-line validation |
+| Parquet | Analytical storage, intermediate layers | Binary, needs a library, schema evolution rules |
+
+Rule of thumb for a pipeline: **land the source format as received (raw), convert to Parquet for intermediate work, load typed tables into the warehouse.** You keep fidelity and gain speed.
+
+## CSV done properly
+
+```python title="read_csv_stdlib.py"
+import csv
+from pathlib import Path
+
+def read_exams(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        return [row for row in reader]
+```
+
+`newline=""` is required by the `csv` module to handle quoted newlines correctly. `encoding="utf-8"` avoids the Windows default (`cp1252`) mangling names with accents — a real source of corrupt patient-adjacent fields.
+
+Writing, with an atomic swap so a crash never leaves a half file:
+
+```python title="atomic_write.py"
+import csv, os
+from pathlib import Path
+
+def write_csv_atomic(rows: list[dict], path: Path) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(tmp, path)      # atomic on the same filesystem
+```
+
+`os.replace` is the pattern behind every "load to staging then swap" design you will build in Module 6. Learn it now.
+
+## JSONL
+
+One JSON object per line, which streams cleanly and fails per-record rather than per-file.
+
+```python title="read_jsonl.py"
+import json
+from pathlib import Path
+
+def read_events(path: Path) -> tuple[list[dict], int]:
+    events, bad = [], 0
+    with path.open(encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                bad += 1                    # count and continue; do not crash the batch
+    return events, bad
+```
+
+That "count bad lines, keep going" behaviour is a deliberate choice. Document it: is a malformed line acceptable, or should it fail the batch? For raw ingestion, quarantine and continue; for a regulated feed, fail. Both are defensible; silence is not.
+
+## Parquet
+
+Columnar, compressed, typed, with embedded schema — reads only the columns you ask for.
+
+```python title="to_parquet.py"
+import pandas as pd
+
+df = pd.read_csv("data/raw/exams.csv", dtype={"accession_id": "string"})
+df["scheduled_start"] = pd.to_datetime(df["scheduled_start"])
+df.to_parquet("data/processed/exams.parquet", index=False, compression="zstd")
+```
+
+Why it matters operationally:
+
+- A 240,000-row CSV of exams is roughly 30 MB; the same data in Parquet with zstd is a few MB.
+- Selecting two columns from Parquet reads only those columns; a CSV scan reads everything.
+- Types survive. A CSV round trip turns ids into integers, drops leading zeros, and guesses dates with American assumptions.
+
+```python title="read_parquet_selected.py"
+import pyarrow.parquet as pq
+
+table = pq.read_table("data/processed/exams.parquet", columns=["room", "status", "scan_start"])
+print(table.num_rows, table.schema)
+```
+
+## Schema: the contract
+
+```python title="schema.py"
+EXAM_DTYPES = {
+    "accession_id": "string",
+    "patient_id": "string",
+    "modality": "category",
+    "protocol": "string",
+    "room": "string",
+    "technologist_id": "string",
+    "status": "category",
+    "contrast": "boolean",
+}
+
+EXAM_DATES = ["scheduled_start", "scan_start", "scan_end", "created_at"]
+```
+
+Pass `dtype=` and `parse_dates=` explicitly, every time. Letting pandas infer types is how `room` becomes an integer, `007` becomes `7`, and `NA` becomes NaN in a string column.
+
+## Which line endings, which delimiters
+
+Real exports from hospital systems are frequently semicolon-delimited, `cp1252`-encoded, and full of trailing spaces. Detect rather than assume:
+
+```python title="sniff.py"
+import csv
+from pathlib import Path
+
+def sniff(path: Path) -> dict:
+    sample = path.read_text(encoding="utf-8", errors="replace")[:8192]
+    return csv.Sniffer().sniff(sample, delimiters=",;\t|").__dict__
+```
+
+And normalise on the way in: strip whitespace from keys and string values, uppercase status codes, and record what you changed. Your staging model should not have to guess.
+
+## Key takeaways
+
+- CSV for interchange, JSONL for events, Parquet for analytical storage.
+- Always specify encoding, dtypes and date columns; never trust inference.
+- Write to a temp file and `os.replace` for atomic loads.
+- Decide explicitly whether a malformed record fails the batch or is quarantined.
+
+=== m04l4 | pandas patterns that scale | 26
+
+## The mental model
+
+pandas is a labelled, column-oriented array library. Every operation is either **vectorised** (fast, operates on whole columns) or **Python-level iteration** (slow, one row at a time). Most pandas performance advice reduces to: stay vectorised.
+
+```python title="setup.py"
+import pandas as pd
+
+df = pd.read_csv("data/raw/exams.csv",
+                 dtype={"accession_id": "string", "room": "string"},
+                 parse_dates=["scheduled_start", "scan_start", "scan_end"])
+```
+
+## Filter, select, assign — in one expression
+
+```python title="filter_assign.py"
+completed = (
+    df.loc[df["status"] == "completed", ["room", "protocol", "scan_start", "scan_end"]]
+      .assign(duration_min=lambda d: (d["scan_end"] - d["scan_start"]).dt.total_seconds() / 60)
+      .query("duration_min > 0")
+      .reset_index(drop=True)
+)
+```
+
+Three useful habits: `.loc[rows, cols]` for explicit selection, `.assign()` for derived columns so the chain stays readable, and `.query()` for filters that read like SQL.
+
+## The SettingWithCopy warning, decoded
+
+```python title="bad_and_good.py"
+# BAD: chained indexing — may modify a temporary copy and does nothing
+df[df["status"] == "completed"]["duration"] = 30
+
+# GOOD: single .loc call
+df.loc[df["status"] == "completed", "duration"] = 30
+```
+
+The warning is not noise. It tells you the assignment may be lost. Use `.loc` once, with both indexers.
+
+## groupby: named aggregation
+
+```python title="groupby.py"
+summary = (
+    completed.groupby("protocol", observed=True)
+             .agg(
+                 exams=("duration_min", "size"),
+                 p50=("duration_min", "median"),
+                 avg=("duration_min", "mean"),
+                 p90=("duration_min", lambda s: s.quantile(0.9)),
+             )
+             .reset_index()
+             .sort_values("p90", ascending=False)
+)
+```
+
+`observed=True` matters with categorical columns: without it, pandas generates the full cross-product of categories, which can explode memory on high-cardinality data.
+
+## Merging without inflating rows
+
+The same fan-out bug from SQL exists here, and pandas will happily do it:
+
+```python title="merge.py"
+rooms = pd.DataFrame({"room_code": ["MRI-1", "MRI-2"], "display": ["Suite 1", "Suite 2"]})
+
+merged = df.merge(rooms, how="left", left_on="room", right_on="room_code",
+                  validate="many_to_one")     # raises if rooms has duplicate keys
+```
+
+`validate="many_to_one"` turns a silent data corruption into an exception. Use it every time you can name the relationship: `"one_to_one"`, `"many_to_one"`, `"one_to_many"`, `"many_to_many"`.
+
+Then check the row count:
+
+```python title="row_count_guard.py"
+before = len(df)
+if len(merged) != before:
+    raise ValueError(f"merge changed row count: {before} -> {len(merged)}")
+```
+
+## Avoid iterrows
+
+```python title="iterrows_bad.py"
+for _, row in df.iterrows():          # ~100x slower, loses dtypes
+    total += row["duration_min"]
+```
+
+```python title="vectorised_good.py"
+total = df["duration_min"].sum()
+df["is_long"] = df["duration_min"] > df["duration_min"].quantile(0.9)
+```
+
+If you genuinely need per-row logic with early exit, that is a signal the data is small enough for a loop, or that the logic belongs in SQL. `apply` sits between the two: acceptable for a single non-vectorisable function, still slow over millions of rows.
+
+## Memory: dtypes are not a detail
+
+```python title="dtypes.py"
+df["modality"] = df["modality"].astype("category")
+df["status"] = df["status"].astype("category")
+df["contrast"] = df["contrast"].astype("boolean")   # nullable boolean, not object
+df.info(memory_usage="deep")
+```
+
+On a 240k-row frame this is a rounding error; on 50 million rows it is the difference between fitting in memory and not. Process in chunks when the file is larger than RAM:
+
+```python title="chunked.py"
+total = 0
+for chunk in pd.read_csv("data/raw/exams.csv", chunksize=100_000):
+    total += len(chunk[chunk["status"] == "completed"])
+```
+
+## Time series basics
+
+```python title="resample.py"
+daily = (
+    df.set_index("scan_start")
+      .resample("D")                     # requires a DatetimeIndex
+      .size()
+      .rename("exams")
+      .reset_index()
+)
+
+# complete the calendar so missing days appear as zero
+full = daily.set_index("scan_start").asfreq("D", fill_value=0).reset_index()
+```
+
+`resample` plus `asfreq` gives you the date spine you built by hand in SQL, in two lines.
+
+## Writing to Postgres
+
+```python title="to_sql.py"
+from sqlalchemy import create_engine
+
+engine = create_engine("postgresql+psycopg://iodp:iodp@localhost:5432/warehouse")
+df.to_sql("exams", engine, schema="raw", if_exists="append", index=False, method="multi")
+```
+
+`to_sql` is fine for thousands of rows and painful for millions. For real volume use `COPY` (Module 6), which is roughly an order of magnitude faster.
+
+## Key takeaways
+
+- Stay vectorised; `iterrows` is a last resort, not a loop style.
+- `.loc` once, `.assign()` for derived columns, `.query()` for readable filters.
+- Always `validate=` your merges and guard the row count.
+- Choose dtypes deliberately; categoricals and nullable types save memory and prevent surprises.
+- `resample().asfreq()` is the pandas date spine.
+
+=== m04l5 | HTTP, retries, and secrets | 24
+
+## What an API client must handle
+
+Real APIs fail in specific ways: they time out, rate-limit, paginate, return 200 with an error body, and rotate credentials. A client that only handles the happy path is a client that pages you at 4 a.m.
+
+```python title="client.py"
+from __future__ import annotations
+
+import logging
+import os
+import random
+import time
+
+import requests
+
+log = logging.getLogger(__name__)
+
+BASE = "https://api.example-hospital.org/v1"
+
+
+class ApiError(RuntimeError):
+    pass
+
+
+def get_json(path: str, *, params: dict | None = None, attempts: int = 5) -> dict:
+    token = os.environ["IODP_API_TOKEN"]        # fail fast if unset
+    url = f"{BASE}{path}"
+    for attempt in range(1, attempts + 1):
+        try:
+            r = requests.get(
+                url,
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=(5, 30),                # (connect, read)
+            )
+        except requests.Timeout:
+            log.warning("timeout on attempt %s for %s", attempt, path)
+        else:
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code in (429, 500, 502, 503, 504):
+                wait = min(2 ** attempt, 60) + random.uniform(0, 1)
+                log.warning("HTTP %s on %s, retrying in %.1fs", r.status_code, path, wait)
+                time.sleep(wait)
+                continue
+            raise ApiError(f"HTTP {r.status_code} for {url}: {r.text[:200]}")
+        time.sleep(min(2 ** attempt, 60))
+    raise ApiError(f"giving up on {url} after {attempts} attempts")
+```
+
+Points worth copying into your own code:
+
+- **Always set a timeout.** The default is "forever", which is how a DAG hangs until someone notices.
+- **Retry only what is retryable.** 429 and 5xx yes; 400/401/404 no — retrying a bad request just wastes five minutes.
+- **Exponential backoff with jitter.** Without jitter, a hundred workers retry in lockstep and re-trigger the rate limit.
+- **Fail fast on missing config.** `os.environ["TOKEN"]` raises `KeyError` immediately; `os.environ.get` returning `None` produces a confusing 401 later.
+
+## Pagination
+
+Three common styles; you must handle whichever the API uses.
+
+```python title="paginate.py"
+def all_pages(path: str) -> list[dict]:
+    out, page, guard = [], 1, 0
+    while True:
+        guard += 1
+        if guard > 1000:
+            raise ApiError("page guard tripped — pagination likely broken")
+        body = get_json(path, params={"page": page, "per_page": 500})
+        items = body.get("data", [])
+        out.extend(items)
+        if len(items) < 500 or not body.get("next_page"):
+            return out
+        page += 1
+```
+
+The guard matters: an API that always returns a `next` cursor creates an infinite loop that fills a disk. Cursor style is the same shape, reading `body["next_cursor"]` instead of a page number.
+
+## Idempotency at the HTTP layer
+
+If the source supports it, send an idempotency key so a retried POST does not create a duplicate:
+
+```python title="idempotent_post.py"
+requests.post(url, json=payload, headers={"Idempotency-Key": key}, timeout=30)
+```
+
+Not all APIs honour it. When they do not, your loader must dedupe on a natural key — the same habit from Module 6.
+
+## Secrets: the rules
+
+1. Never hard-code a token, password or connection string.
+2. Never log a token. Log `token=***set***` at most, or nothing.
+3. Never commit `.env`. Commit `.env.example` with placeholder values.
+4. Use the platform's secret store in production (Airflow connections, GitHub Actions secrets, a cloud secret manager).
+5. Rotate on exposure. Deleting a commit does not un-leak a secret.
+
+```python title="config.py"
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+
+@dataclass(frozen=True)
+class Settings:
+    pg_host: str
+    pg_port: int
+    pg_database: str
+    pg_user: str
+    pg_password: str
+    raw_dir: Path
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            pg_host=os.environ.get("PGHOST", "localhost"),
+            pg_port=int(os.environ.get("PGPORT", "5432")),
+            pg_database=os.environ.get("PGDATABASE", "warehouse"),
+            pg_user=os.environ.get("PGUSER", "iodp"),
+            pg_password=os.environ["PGPASSWORD"],
+            raw_dir=Path(os.environ.get("RAW_DIR", "./data/raw")),
+        )
+
+    def __repr__(self) -> str:                     # never print the password
+        return f"Settings(pg_host={self.pg_host!r}, db={self.pg_database!r}, raw_dir={self.raw_dir})"
+```
+
+One `Settings` object, built once at startup, injected into functions. No module reads `os.environ` in six places, and no log line accidentally dumps a credential.
+
+## Testing a client without the network
+
+```python title="test_client.py"
+from unittest.mock import patch
+import pytest
+from iodp_ingest.client import get_json, ApiError
+
+
+def test_retries_then_succeeds():
+    responses = [
+        type("R", (), {"status_code": 503, "text": "unavailable", "json": lambda: {}})(),
+        type("R", (), {"status_code": 200, "text": "", "json": lambda: {"ok": True}})(),
+    ]
+    with patch("iodp_ingest.client.requests.get", side_effect=responses), \
+         patch("iodp_ingest.client.time.sleep"), \
+         patch.dict("os.environ", {"IODP_API_TOKEN": "x"}):
+        assert get_json("/exams") == {"ok": True}
+```
+
+Patching `time.sleep` keeps the test fast; patching the session keeps it offline. This is the standard shape of an ingestion test, and it is what "testable design" buys you.
+
+## Key takeaways
+
+- Always set timeouts; retry only 429/5xx; back off with jitter.
+- Paginate with a guard so a broken cursor cannot loop forever.
+- Config in one Settings object, secrets from the environment, never logged.
+- Mock the network in tests so CI stays fast and deterministic.
+
+=== m04l6 | Lab: generate the imaging dataset | 50
+
+## Goal
+
+Write the synthetic data generator that produces the four IODP sources. This is a real deliverable: every later module reads these files, and the planted data-quality problems are what your tests will catch.
+
+> [!lab] Time and output
+> 60–90 minutes. Output: `ingestion/src/iodp_ingest/generate.py`, runnable with `uv run iodp-generate --out data/raw`, producing four files, committed (the code, not the data).
+
+## Specification
+
+| File | Rows | Contents |
+| --- | --- | --- |
+| `exams.csv` | ~240,000 | One row per scheduled exam over 300 days |
+| `scanner_events.jsonl` | ~50,000 | Scanner telemetry events |
+| `staffing.csv` | ~3,000 | Technologist shifts |
+| `no_shows.csv` | ~8,000 | Cancellation / no-show log with reasons |
+
+Requirements: deterministic given a seed, plausible distributions, and these planted defects:
+
+- ~0.3% duplicate accession numbers (same exam exported twice)
+- ~0.1% negative durations (`scan_end` before `scan_start`)
+- Two status spellings (`completed` and `Completed`)
+- ~140 exams with a NULL room
+- ~200 completed exams missing `scan_end`
+
+## Step 1 — Write the generator
+
+```python title="ingestion/src/iodp_ingest/generate.py"
+"""Generate synthetic MRI operations data for IODP.
+
+Deterministic: same seed -> byte-identical output. No patient data, no PHI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import random
+from datetime import datetime, timedelta
+from pathlib import Path
+
+START = datetime(2026, 1, 1, 7, 0)
+DAYS = 300
+
+ROOMS = {"MRI-1": "MRI", "MRI-2": "MRI", "CT-1": "CT"}
+TECHS = [f"TECH{i:02d}" for i in range(1, 8)]
+
+# protocol -> (modality, body_part, mean minutes, sd minutes, contrast likely)
+PROTOCOLS: dict[str, tuple[str, str, float, float, bool]] = {
+    "MRI BRAIN W/WO":   ("MRI", "BRAIN",   55, 10, True),
+    "MRI BRAIN WO":     ("MRI", "BRAIN",   35,  7, False),
+    "MRI LSPINE":       ("MRI", "LSPINE",  40,  9, False),
+    "MRI KNEE":         ("MRI", "KNEE",    30,  6, False),
+    "MRI ABDOMEN":      ("MRI", "ABDOMEN", 50, 12, True),
+    "CT HEAD WO":       ("CT",  "HEAD",    12,  3, False),
+    "CT ABDOMEN W":     ("CT",  "ABDOMEN", 20,  5, True),
+    "CT CHEST":         ("CT",  "CHEST",   15,  4, True),
+}
+
+STATUSES = (
+    ["completed"] * 82 + ["cancelled"] * 7 + ["no_show"] * 6 + ["in_progress"] * 5
+)
+
+
+def iso(dt: datetime | None) -> str:
+    return "" if dt is None else dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def minutes_between(a: datetime | None, b: datetime | None) -> str:
+    if a is None or b is None:
+        return ""
+    return str(round((b - a).total_seconds() / 60, 1))
+
+
+def build_exams(rng: random.Random, target: int) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    protocols = list(PROTOCOLS)
+    accession = 1
+    while len(rows) < target:
+        day = START + timedelta(days=rng.randrange(DAYS))
+        if day.weekday() >= 5 and rng.random() > 0.15:   # mostly weekdays
+            continue
+        protocol = rng.choice(protocols)
+        modality, body_part, mean, sd, contrast_likely = PROTOCOLS[protocol]
+        rooms = [r for r, m in ROOMS.items() if m == modality]
+        room = rng.choice(rooms)
+
+        scheduled = day.replace(hour=rng.randrange(7, 19), minute=rng.choice([0, 15, 30, 45]))
+        status = rng.choice(STATUSES)
+        scan_start = scan_end = None
+        if status in ("completed", "in_progress"):
+            scan_start = scheduled + timedelta(minutes=rng.randrange(0, 25))
+            duration = max(5.0, rng.gauss(mean, sd))
+            scan_end = scan_start + timedelta(minutes=duration)
+
+        rows.append({
+            "accession_id": f"ACC{accession:07d}",
+            "patient_id": f"PT{rng.randrange(1, 20000):06d}",
+            "modality": modality,
+            "body_part": body_part,
+            "protocol": protocol,
+            "room": room,
+            "technologist_id": rng.choice(TECHS),
+            "scheduled_start": iso(scheduled),
+            "scan_start": iso(scan_start),
+            "scan_end": iso(scan_end if status == "completed" else None),
+            "status": status,
+            "contrast": str(contrast_likely and rng.random() < 0.8).lower(),
+            "duration_min": minutes_between(scan_start, scan_end),
+        })
+        accession += 1
+    return rows
+
+
+def plant_defects(rows: list[dict[str, str]], rng: random.Random) -> list[dict[str, str]]:
+    """Deliberate mess so tests and staging logic have something to catch."""
+    n = len(rows)
+
+    # duplicate exports
+    for _ in range(int(n * 0.003)):
+        rows.append(dict(rows[rng.randrange(n)]))
+
+    # negative durations
+    for i in rng.sample(range(n), int(n * 0.001)):
+        rows[i]["scan_end"] = rows[i]["scan_start"]
+        rows[i]["duration_min"] = "-10.0"
+
+    # inconsistent casing
+    for i in rng.sample(range(n), 400):
+        if rows[i]["status"] == "completed":
+            rows[i]["status"] = "Completed"
+
+    # unassigned rooms
+    for i in rng.sample(range(n), 140):
+        rows[i]["room"] = ""
+
+    # completed but no end time
+    for i in rng.sample(range(n), 200):
+        rows[i]["scan_end"] = ""
+        rows[i]["duration_min"] = ""
+    return rows
+
+
+def build_events(rng: random.Random, target: int) -> list[dict]:
+    events = []
+    kinds = ["sequence_start", "sequence_end", "helium_check", "coil_change", "error"]
+    for _ in range(target):
+        ts = START + timedelta(days=rng.randrange(DAYS), minutes=rng.randrange(0, 720))
+        events.append({
+            "event_id": f"EV{rng.randrange(10**9):09d}",
+            "event_ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),   # UTC on purpose
+            "room": rng.choice(list(ROOMS)),
+            "event_type": rng.choices(kinds, weights=[40, 40, 8, 8, 4])[0],
+            "sequence_count": rng.randrange(1, 9),
+            "helium_level_pct": round(rng.uniform(45, 72), 2),
+        })
+    return events
+
+
+def build_staffing(rng: random.Random) -> list[dict[str, str]]:
+    rows = []
+    for d in range(DAYS):
+        day = START + timedelta(days=d)
+        if day.weekday() >= 5:
+            continue
+        for tech in rng.sample(TECHS, 4):
+            start = day.replace(hour=rng.choice([7, 8, 11]), minute=0)
+            end = start + timedelta(hours=8)
+            rows.append({
+                "shift_id": f"SH{d:04d}{tech}",
+                "technologist_id": tech,
+                "room": rng.choice(list(ROOMS)),
+                "shift_start": iso(start),
+                "shift_end": iso(end),
+            })
+    return rows
+
+
+def build_no_shows(rng: random.Random, exams: list[dict[str, str]]) -> list[dict[str, str]]:
+    candidates = [r for r in exams if r["status"] in ("cancelled", "no_show")]
+    reasons = ["patient_cancelled", "claustrophobia", "device_unsafe", "transport",
+               "no_show", "rescheduled", "insurance"]
+    rows = []
+    for i, exam in enumerate(rng.sample(candidates, min(8000, len(candidates))), start=1):
+        rows.append({
+            "log_id": f"NS{i:06d}",
+            "accession_id": exam["accession_id"],
+            "logged_at": exam["scheduled_start"],
+            "reason_code": rng.choice(reasons),
+            "notice_hours": str(round(rng.choice([0, 1, 2, 24, 48, 72]) + rng.random(), 1)),
+        })
+    return rows
+
+
+def write_csv(rows: list[dict[str, str]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    tmp.replace(path)
+
+
+def write_jsonl(rows: list[dict], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+    tmp.replace(path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate synthetic IODP source data")
+    parser.add_argument("--out", type=Path, default=Path("data/raw"))
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--exams", type=int, default=240_000)
+    parser.add_argument("--events", type=int, default=50_000)
+    args = parser.parse_args(argv)
+
+    rng = random.Random(args.seed)
+    exams = plant_defects(build_exams(rng, args.exams), rng)
+    events = build_events(rng, args.events)
+    staffing = build_staffing(rng)
+    no_shows = build_no_shows(rng, exams)
+
+    write_csv(exams, args.out / "exams.csv")
+    write_jsonl(events, args.out / "scanner_events.jsonl")
+    write_csv(staffing, args.out / "staffing.csv")
+    write_csv(no_shows, args.out / "no_shows.csv")
+
+    print(f"wrote {len(exams):,} exams, {len(events):,} events, "
+          f"{len(staffing):,} shifts, {len(no_shows):,} no-show logs to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+## Step 2 — Run it and sanity-check
+
+```bash title="terminal"
+cd ~/projects/iodp/ingestion
+uv add --dev pytest
+uv run iodp-generate --out ../data/raw --exams 20000
+ls -lh ../data/raw
+head -n 3 ../data/raw/exams.csv
+wc -l ../data/raw/*.csv
+```
+
+Check the defects are really there:
+
+```bash title="terminal"
+grep -c "Completed" ../data/raw/exams.csv          # ~ a few hundred
+awk -F',' 'NR>1 && $13 < 0' ../data/raw/exams.csv | wc -l   # negative durations
+```
+
+## Step 3 — Test determinism
+
+```python title="ingestion/tests/test_generate.py"
+import csv
+from pathlib import Path
+from iodp_ingest.generate import main
+
+
+def test_generation_is_deterministic(tmp_path: Path):
+    main(["--out", str(tmp_path), "--exams", "2000", "--events", "200"])
+    first = (tmp_path / "exams.csv").read_bytes()
+
+    main(["--out", str(tmp_path), "--exams", "2000", "--events", "200"])
+    second = (tmp_path / "exams.csv").read_bytes()
+
+    assert first == second, "same seed must produce identical bytes"
+
+
+def test_planted_defects_exist(tmp_path: Path):
+    main(["--out", str(tmp_path), "--exams", "5000", "--events", "100"])
+    with (tmp_path / "exams.csv").open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert any(r["status"] == "Completed" for r in rows)
+    assert any(r["room"] == "" for r in rows)
+    assert len(rows) > 5000, "duplicates should make the file longer than requested"
+```
+
+```bash title="terminal"
+uv run pytest -q
+```
+
+## Prove it
+
+- [ ] Four files are written to `data/raw` with plausible row counts
+- [ ] Running twice with the same seed produces byte-identical files
+- [ ] `grep -c Completed` is nonzero; negative durations exist; some rooms are empty
+- [ ] `pytest` passes, including the determinism test
+- [ ] `data/raw/` is gitignored, and the generator code is committed
+
+> [!tip] Keep the generator honest
+> When you change a distribution later, note it in `docs/decisions.md`. A reproducible dataset with documented assumptions is a professional artefact; a mystery CSV is not.

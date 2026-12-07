@@ -1,0 +1,544 @@
+=== m02l1 | How a SQL engine thinks | 20
+
+## SQL is declarative, and that changes everything
+
+You describe the result you want; the engine decides how to get it. Two consequences matter daily:
+
+1. **The same logical query can have wildly different performance** depending on indexes, statistics and join order. Writing "correct SQL" is only half the job.
+2. **You can predict results without running the query** if you know the logical order of evaluation. That is how you stop guessing.
+
+## The logical order of evaluation
+
+Written order is not execution order. This is the single most useful thing to memorise:
+
+```
+FROM / JOIN      → build the working set of rows
+WHERE            → filter rows
+GROUP BY         → collapse into groups
+HAVING           → filter groups
+SELECT           → compute output expressions, apply aliases
+DISTINCT         → deduplicate
+ORDER BY         → sort (aliases are available here)
+LIMIT / OFFSET   → slice
+```
+
+Three practical payoffs:
+
+- `WHERE` cannot use a `SELECT` alias, because `SELECT` has not run yet. `HAVING` can, in Postgres, but do not rely on it for clarity.
+- `WHERE` filters rows; `HAVING` filters groups. `WHERE count(*) > 5` is an error; `HAVING count(*) > 5` is not.
+- `LIMIT` without `ORDER BY` gives an arbitrary set of rows. It is not "the first five" in any meaningful sense.
+
+## What happens when you press enter
+
+1. **Parse** — is this valid SQL?
+2. **Rewrite** — expand views, inline CTEs (Postgres does this for most non-recursive CTEs).
+3. **Plan** — enumerate access paths (sequential scan, index scan, bitmap scan), join algorithms (nested loop, hash join, merge join), and estimate costs from table statistics.
+4. **Execute** — run the chosen plan, streaming rows to the client.
+
+The planner's estimates come from `ANALYZE` statistics: row counts, distinct-value counts, histograms. If statistics are stale, the plan can be catastrophically wrong — one reason a query that was fine yesterday takes forty minutes today.
+
+```sql title="psql"
+explain analyze
+select room, count(*)
+from raw.exams
+where status = 'completed'
+group by room;
+```
+
+Read the output bottom-up: the innermost node produces rows, parents consume them. Look for `Seq Scan` on a large table with a selective filter (a missing index), and for a huge gap between `rows=` (estimated) and `actual rows=` (reality).
+
+## Scans, indexes, and when an index does not help
+
+| Access path | When it wins |
+| --- | --- |
+| Sequential scan | Reading a large fraction of the table, or the table is small |
+| B-tree index scan | Highly selective equality or range on an indexed column |
+| Bitmap index scan | Moderately selective, combining several conditions |
+| Index-only scan | All needed columns are in the index (covering) |
+
+```sql title="psql"
+create index exams_room_start_idx on raw.exams (room, scheduled_start);
+```
+
+A composite index on `(room, scheduled_start)` helps `where room = 'MRI-1' order by scheduled_start` because the index provides both filtering and ordering. It will not help `where scheduled_start > now() - interval '7 days'` on its own — leading-column rule.
+
+An index on a boolean or a two-value status column is usually ignored: if half the table matches, scanning is cheaper than chasing pointers. And every index slows inserts, which matters for append-heavy raw tables.
+
+## Common misconceptions
+
+- **"CTEs are always faster."** In Postgres 12+, CTEs are inlined by default unless `MATERIALIZED` is specified. They are for readability, not speed.
+- **"The database stores rows in insertion order."** Without `ORDER BY`, row order is undefined and can change between runs. Never build logic on implicit ordering.
+- **"`count(*)` on a huge table is free."** It has to count. Approximations exist (`pg_class.reltuples`), but they are estimates.
+- **"Views make queries faster."** A view is a stored query, expanded at planning time. It saves keystrokes, not compute. Materialised views save compute.
+
+## Reading a query like an engineer
+
+```sql title="psql"
+select room,
+       count(*)                                        as exams,
+       round(avg(extract(epoch from (scan_end - scan_start)) / 60)::numeric, 1) as avg_min
+from raw.exams
+where status = 'completed'
+  and scheduled_start >= date '2026-01-01'
+group by room
+order by exams desc;
+```
+
+Before running it, answer: which table is scanned, which rows survive the filter, what one output row represents (a room), and which aggregate could be distorted by NULLs. `avg(scan_end - scan_start)` silently ignores rows where either timestamp is NULL — which is usually what you want for duration, but you must *know* it.
+
+## Key takeaways
+
+- Logical order: FROM → WHERE → GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY → LIMIT.
+- The planner chooses the physical plan from statistics; `EXPLAIN ANALYZE` is how you see it.
+- Indexes help selective predicates and ordering; they cost write throughput.
+- Row order without `ORDER BY` is undefined — never depend on it.
+
+=== m02l2 | SELECT, WHERE, GROUP BY, HAVING | 25
+
+## The table we use all course
+
+```sql title="schema"
+raw.exams (
+  accession_id     text primary key,
+  patient_id       text,          -- synthetic hash, never a real MRN
+  modality         text,          -- MRI, CT, US, XR
+  body_part        text,          -- BRAIN, SPINE, KNEE...
+  protocol         text,          -- 'MRI BRAIN W/WO', 'MRI LSPINE'
+  room             text,          -- MRI-1, MRI-2, CT-1
+  technologist_id  text,
+  scheduled_start  timestamptz,
+  scan_start       timestamptz,
+  scan_end         timestamptz,
+  status           text,          -- completed, cancelled, no_show, in_progress
+  contrast         boolean,
+  created_at       timestamptz
+)
+```
+
+## Filtering: be explicit about NULL
+
+```sql title="psql"
+-- completed MRI exams in the last 90 days
+select accession_id, protocol, scan_start
+from raw.exams
+where modality = 'MRI'
+  and status = 'completed'
+  and scheduled_start >= now() - interval '90 days'
+order by scheduled_start desc
+limit 20;
+```
+
+Now the trap:
+
+```sql title="psql"
+-- WRONG: silently drops rows where status is NULL
+select count(*) from raw.exams where status <> 'cancelled';
+
+-- RIGHT: treats NULL as "not cancelled"
+select count(*) from raw.exams where status is distinct from 'cancelled';
+
+-- also right, and explicit about the intent
+select count(*) from raw.exams where status is null or status <> 'cancelled';
+```
+
+`NULL` means unknown. `NULL <> 'cancelled'` is unknown, not true, so `WHERE` discards it. This one behaviour has produced more wrong dashboards than any other SQL feature.
+
+Useful predicates:
+
+```sql title="psql"
+where contrast is true                       -- not `= true`, though both work
+where scan_end is null                       -- exams that never finished
+where status in ('cancelled', 'no_show')
+where protocol ilike '%brain%'               -- case-insensitive
+where scheduled_start between '2026-01-01' and '2026-03-31'
+where extract(dow from scheduled_start) not in (0, 6)   -- weekdays
+```
+
+`ILIKE` is convenient but cannot use a normal B-tree index; for large tables prefer normalising case at ingestion.
+
+## Aggregates and the columns you are allowed to select
+
+```sql title="psql"
+select room,
+       count(*)                as exams,
+       count(scan_end)         as completed_with_end,
+       count(distinct protocol) as protocols,
+       avg(extract(epoch from (scan_end - scan_start)) / 60) as avg_min
+from raw.exams
+where status = 'completed'
+group by room
+order by exams desc;
+```
+
+Rules that follow from `GROUP BY`:
+
+- Every non-aggregated column in `SELECT` must appear in `GROUP BY`. Postgres enforces this; MySQL historically did not, which is where a lot of bad habits come from.
+- `count(*)` counts rows; `count(col)` counts non-NULL values; `count(distinct col)` counts distinct non-NULL values.
+- `avg` ignores NULLs and divides by the count of non-NULLs. That is usually correct, but it means an "average duration" can be computed from only the exams that finished.
+- `sum` of no rows is `NULL`, not `0`. Wrap in `coalesce(sum(x), 0)` when a zero is meaningful.
+
+## HAVING filters groups
+
+```sql title="psql"
+select room, count(*) as exams
+from raw.exams
+where scheduled_start >= date '2026-01-01'
+group by room
+having count(*) > 1000
+order by exams desc;
+```
+
+If the condition is about a single row, put it in `WHERE` — it reduces the rows before grouping and is cheaper. `HAVING` is only for conditions on aggregates.
+
+## FILTER: conditional aggregation without CASE
+
+Postgres supports the standard `FILTER` clause, which is cleaner than `CASE` inside aggregates:
+
+```sql title="psql"
+select room,
+       count(*)                                        as scheduled,
+       count(*) filter (where status = 'completed')     as completed,
+       count(*) filter (where status = 'no_show')       as no_shows,
+       round(100.0 * count(*) filter (where status = 'no_show') / count(*), 2) as noshow_pct
+from raw.exams
+where scheduled_start >= date '2026-01-01'
+group by room
+order by noshow_pct desc;
+```
+
+Multiply by `100.0`, not `100`. Integer division in SQL truncates: `3/4` is `0`. This is another classic silent-zero bug.
+
+## DISTINCT and DISTINCT ON
+
+```sql title="psql"
+-- how many distinct protocols per modality?
+select modality, count(distinct protocol) from raw.exams group by modality;
+
+-- most recent exam per room (Postgres-specific, very useful)
+select distinct on (room) room, accession_id, scheduled_start
+from raw.exams
+order by room, scheduled_start desc;
+```
+
+`SELECT DISTINCT` deduplicates whole rows. When you find yourself writing `select distinct` to fix duplicate rows, stop: the real problem is an unintended join fan-out upstream (next lesson).
+
+## Formatting output for humans
+
+```sql title="psql"
+select room,
+       to_char(date_trunc('month', scheduled_start), 'YYYY-MM') as month,
+       count(*) as exams,
+       round(avg(extract(epoch from (scan_end - scan_start)) / 60)::numeric, 1) as avg_min
+from raw.exams
+where status = 'completed'
+group by 1, 2
+order by 1, 2;
+```
+
+`group by 1, 2` refers to output columns by position — convenient in exploration, dangerous in anything saved. Name the columns in code that ships.
+
+## Key takeaways
+
+- `NULL` comparisons are unknown; use `IS NULL` or `IS DISTINCT FROM`.
+- Grouping requires every non-aggregate in `GROUP BY`; `HAVING` filters aggregates.
+- `FILTER (WHERE …)` beats `CASE` for conditional counts.
+- Use `100.0` for percentages, and `coalesce` when a zero is meaningful.
+- `DISTINCT` hides fan-out; find the duplicate source instead.
+
+=== m02l3 | Joins, set logic, and the NULL trap | 26
+
+## Join types, precisely
+
+Given `exams` (100 rows) and `rooms` (4 rows, each matching 25 exams):
+
+| Join | Rows out | Keeps |
+| --- | --- | --- |
+| `INNER JOIN` | 100 (if all match) | Only rows with a match on both sides |
+| `LEFT JOIN` | 100 + unmatched exams | All left rows; NULLs on the right where missing |
+| `RIGHT JOIN` | Same as LEFT with sides swapped | Rarely needed — rewrite as LEFT |
+| `FULL OUTER JOIN` | All matched plus unmatched from both | Both sides, NULLs where missing |
+| `CROSS JOIN` | 100 × 4 = 400 | Every combination; useful for date spines and grids |
+
+```sql title="psql"
+select e.room, r.display_name, count(*) as exams
+from raw.exams e
+join raw.rooms r on r.room_code = e.room
+where e.status = 'completed'
+group by e.room, r.display_name
+order by exams desc;
+```
+
+Note the filter placement with an outer join — this is the second most expensive beginner bug:
+
+```sql title="psql"
+-- WRONG: turns the LEFT JOIN into an INNER JOIN, because the WHERE
+-- discards the rows where the right side is NULL
+select e.accession_id, r.display_name
+from raw.exams e
+left join raw.rooms r on r.room_code = e.room
+where r.is_active;          -- NULL for unmatched, so those rows vanish
+
+-- RIGHT: filter the right table in the join condition
+select e.accession_id, r.display_name
+from raw.exams e
+left join raw.rooms r on r.room_code = e.room and r.is_active;
+```
+
+## Fan-out: the number one cause of wrong numbers
+
+If you join a fact table to a table with more than one matching row, rows multiply and every `sum` and `count` after that is inflated.
+
+```sql title="psql"
+-- exams has 3 rows per accession because patient_id has duplicates upstream
+select count(*) from raw.exams;                       -- 240,000
+select count(distinct accession_id) from raw.exams;    -- 238,412
+
+-- this count is 240,000 — looks plausible, is 1,588 too high
+select count(*) from raw.exams where status = 'completed';
+```
+
+Diagnose with a grain check before trusting any aggregate:
+
+```sql title="psql"
+select accession_id, count(*)
+from raw.exams
+group by accession_id
+having count(*) > 1
+order by 2 desc
+limit 20;
+```
+
+Then deduplicate deliberately — usually keeping the most recent row per key:
+
+```sql title="psql"
+select distinct on (accession_id) *
+from raw.exams
+order by accession_id, created_at desc;
+```
+
+That `DISTINCT ON` pattern is the standard dedupe in staging models, and you will write it in dbt in Module 7.
+
+## The anti-join: finding what is missing
+
+There is no exam without a room assignment in a clean world; in yours there are 140. Two idiomatic ways to find them:
+
+```sql title="psql"
+-- LEFT JOIN ... IS NULL
+select e.accession_id, e.room
+from raw.exams e
+left join raw.rooms r on r.room_code = e.room
+where r.room_code is null;
+
+-- NOT EXISTS (usually clearer, and NULL-safe)
+select e.accession_id, e.room
+from raw.exams e
+where not exists (select 1 from raw.rooms r where r.room_code = e.room);
+```
+
+Avoid `NOT IN (subquery)` when the subquery can return NULL: the whole predicate becomes unknown and returns zero rows. `NOT EXISTS` has no such trap.
+
+## Set operations
+
+```sql title="psql"
+-- UNION removes duplicates (sorts, costs more)
+select room from raw.exams where status = 'completed'
+union
+select room from raw.exams where status = 'no_show';
+
+-- UNION ALL keeps everything (cheap, usually what you want)
+select accession_id from raw.exams_2025
+union all
+select accession_id from raw.exams_2026;
+
+-- EXCEPT: in 2025 but not 2026
+select accession_id from raw.exams_2025
+except
+select accession_id from raw.exams_2026;
+```
+
+`UNION ALL` plus a later `distinct` is often the same cost as `UNION` but easier to reason about. In an append-only pipeline, `UNION ALL` is almost always correct — deduplication is a modelling decision, not an accident of syntax.
+
+## Joining on time ranges without exploding
+
+A useful pattern: how many exams started while a technologist was on shift?
+
+```sql title="psql"
+select s.technologist_id,
+       count(e.accession_id) as exams_during_shift
+from raw.staffing s
+left join raw.exams e
+       on e.technologist_id = s.technologist_id
+      and e.scan_start >= s.shift_start
+      and e.scan_start <  s.shift_end
+group by s.technologist_id
+order by exams_during_shift desc;
+```
+
+Range joins are fine on modest data but scale poorly: they cannot use a simple index and often become nested loops. On large tables, pre-aggregate or bucket by hour first.
+
+## Practical join checklist
+
+- [ ] Is the join key unique on the "one" side? Verify with `count(*)` vs `count(distinct key)`.
+- [ ] Did the row count change the way you expected? Compare before and after.
+- [ ] Are you filtering the outer side's columns in `WHERE` (breaking the outer join) or in the `ON` clause?
+- [ ] Do any join keys contain NULLs? They will never match, and they silently drop rows.
+- [ ] Is `LEFT` genuinely about preserving unmatched rows, or are you just avoiding a NOT NULL error?
+
+## Key takeaways
+
+- `LEFT JOIN` plus a `WHERE` on the right table becomes an inner join.
+- Fan-out from non-unique keys inflates every downstream aggregate; check grain first.
+- `NOT EXISTS` is the safe anti-join; `NOT IN` breaks on NULLs.
+- `UNION ALL` unless you truly need deduplication.
+
+=== m02l4 | Lab: ten queries on exam data | 45
+
+## Goal
+
+Build a realistic small dataset, then answer ten operational questions in SQL. This is your SQL refresher's proof of work, and the queries become the seed of your dbt staging logic later.
+
+> [!lab] Time and output
+> 45–60 minutes. Output: a file `docs/sql_drills.md` with ten queries and their answers, committed to your repo.
+
+## Step 1 — Create and seed the table
+
+```sql title="sql/02_seed_exams.sql"
+create schema if not exists raw;
+
+drop table if exists raw.exams;
+
+create table raw.exams (
+  accession_id    text primary key,
+  patient_id      text,
+  modality        text,
+  body_part       text,
+  protocol        text,
+  room            text,
+  technologist_id text,
+  scheduled_start timestamptz,
+  scan_start      timestamptz,
+  scan_end        timestamptz,
+  status          text,
+  contrast        boolean,
+  created_at      timestamptz default now()
+);
+
+insert into raw.exams (
+  accession_id, patient_id, modality, body_part, protocol, room, technologist_id,
+  scheduled_start, scan_start, scan_end, status, contrast
+)
+select
+  'ACC' || lpad(g::text, 6, '0')                                   as accession_id,
+  'PT'  || lpad(((g % 9000) + 1)::text, 5, '0')                    as patient_id,
+  (array['MRI','MRI','MRI','CT'])[1 + (g % 4)]                     as modality,
+  (array['BRAIN','LSPINE','KNEE','ABDOMEN'])[1 + (g % 4)]          as body_part,
+  (array['MRI BRAIN W/WO','MRI LSPINE','MRI KNEE','CT ABDOMEN'])[1 + (g % 4)] as protocol,
+  (array['MRI-1','MRI-2','CT-1'])[1 + (g % 3)]                     as room,
+  'TECH' || lpad((1 + (g % 7))::text, 2, '0')                      as technologist_id,
+  timestamptz '2026-01-01 07:00:00' + (g % 300) * interval '1 day'
+      + ((g % 10) + 7) * interval '1 hour'                         as scheduled_start,
+  null, null,
+  (array['completed','completed','completed','completed','cancelled','no_show'])[1 + (g % 6)] as status,
+  (g % 5 = 0)                                                      as contrast
+from generate_series(1, 2000) g;
+
+-- give completed exams a start and end time
+update raw.exams
+set scan_start = scheduled_start + interval '4 minutes',
+    scan_end   = scheduled_start + interval '4 minutes'
+                 + (25 + (abs(hashtext(accession_id)) % 45)) * interval '1 minute'
+where status = 'completed';
+
+-- a few deliberate data quality problems
+update raw.exams set status = 'Completed' where accession_id in ('ACC000010','ACC000011');
+update raw.exams set scan_end = scan_start - interval '10 minutes' where accession_id = 'ACC000012';
+update raw.exams set room = null where accession_id in ('ACC000013','ACC000014');
+
+select count(*) from raw.exams;
+```
+
+```bash title="terminal"
+make psql < sql/02_seed_exams.sql
+```
+
+You should have 2,000 rows including two with a capitalised status, one negative duration, and two unassigned rooms.
+
+## Step 2 — The ten questions
+
+Write each answer in `docs/sql_drills.md` with the query, the result, and one sentence on what surprised you.
+
+1. How many exams per status? Order by count descending.
+2. What is the completion rate overall, and per modality? (Percentage, two decimals.)
+3. Which five protocols have the highest share of cancellations? Show protocol, exams, cancellations, cancel percentage.
+4. What is the average, minimum and maximum exam duration in minutes for completed exams?
+5. How many exams have a NULL room, and what percentage of the total is that?
+6. Which rooms are busiest by completed exams? Include rooms with zero exams if any exist (you may need to fabricate a rooms list).
+7. For each technologist, what is the no-show rate and how many exams did they handle? Only include technologists with more than 50 exams.
+8. What is the busiest day of the week for MRI scans?
+9. How many duplicate accession ids exist in the table if the primary key were removed? (Simulate by counting `accession_id` groups with more than one row — the answer should be zero, which is the lesson.)
+10. For each room, what is the total scanned minutes and the share of the room's total time across all rooms?
+
+## Starter hints
+
+Question 2 uses conditional aggregation and `100.0`:
+
+```sql title="psql"
+select modality,
+       count(*) filter (where status = 'completed') as completed,
+       count(*) as total,
+       round(100.0 * count(*) filter (where status = 'completed') / count(*), 2) as completion_pct
+from raw.exams
+group by modality
+order by modality;
+```
+
+Question 4 — remember integer division and NULLs:
+
+```sql title="psql"
+select
+  round(avg(extract(epoch from (scan_end - scan_start)) / 60)::numeric, 1) as avg_min,
+  round(min(extract(epoch from (scan_end - scan_start)) / 60)::numeric, 1) as min_min,
+  round(max(extract(epoch from (scan_end - scan_start)) / 60)::numeric, 1) as max_min
+from raw.exams
+where status = 'completed';
+```
+
+Question 8 uses `to_char`:
+
+```sql title="psql"
+select to_char(scheduled_start, 'Dy') as dow, count(*)
+from raw.exams
+where modality = 'MRI'
+group by 1
+order by count(*) desc;
+```
+
+## Step 3 — Find the planted problems
+
+Three queries, three findings you should be able to explain:
+
+```sql title="psql"
+-- 1. status values are not standardised
+select status, count(*) from raw.exams group by status order by 2 desc;
+
+-- 2. a negative duration exists
+select accession_id, scan_start, scan_end
+from raw.exams
+where scan_end < scan_start;
+
+-- 3. unassigned rooms
+select accession_id, room, status from raw.exams where room is null;
+```
+
+Write down how each should be handled in a `staging` model: standardise case, invalidate negative durations (or flag them), and decide whether NULL room means "unassigned" or "unknown".
+
+## Prove it
+
+- [ ] All ten queries return a result you can explain out loud
+- [ ] You can point at the rows behind each aggregate (spot-check one count by hand)
+- [ ] You found all three planted issues
+- [ ] `docs/sql_drills.md` is committed with queries and answers
+- [ ] You wrote one paragraph: "what I would fix in staging"
+
+> [!tip] Keep these queries
+> They are the raw material for your dbt models. In Module 7 you will find that a well-written drill query is 80% of a staging model already.

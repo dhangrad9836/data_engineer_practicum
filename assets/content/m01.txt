@@ -1,0 +1,551 @@
+=== m01l1 | The command line for data work | 22
+
+## Why you cannot skip this
+
+Every production data system is operated through a shell. Airflow runs bash commands. Docker is a CLI. dbt is a CLI. When a pipeline fails at 05:00, someone opens a terminal and looks at logs. A GUI-only workflow means you cannot reproduce what the scheduler did, which means you cannot debug it.
+
+You do not need to be a wizard. You need about fifteen commands, used fluently.
+
+## Navigation and inspection
+
+```bash title="terminal"
+pwd                     # where am I
+ls -la                  # all files, long format, including hidden
+cd ~/projects/iodp      # go somewhere
+cd ..                   # up one level
+mkdir -p data/raw/2026-12-04   # create nested folders, no error if present
+```
+
+Reading files without opening an editor:
+
+```bash title="terminal"
+head -n 5 exams.csv           # first five lines — your column headers
+tail -n 20 ingestion.log      # last twenty log lines
+wc -l exams.csv               # row count (remember: includes the header)
+cat .env.example              # print a small file
+less ingestion.log            # scroll a big file; q to quit
+```
+
+`head` and `wc -l` are how you answer "did the loader actually write anything?" in two seconds.
+
+## Finding things
+
+```bash title="terminal"
+grep -i "error" ingestion.log           # case-insensitive search in one file
+grep -rn "psycopg" ingestion/src        # recursive, with line numbers
+find . -name "*.csv" -size +10M         # large CSVs anywhere below here
+ls -lh data/raw                         # human-readable sizes
+```
+
+When a Parquet file is mysteriously 0 bytes, or a log has no errors because the job never started, these commands tell you before you read any code.
+
+## Pipes: the real power
+
+A pipe `|` sends one command's output into the next. This is the data engineering mindset in miniature — small tools, composed.
+
+```bash title="terminal"
+# How many distinct statuses are in the export?
+cut -d',' -f7 exams.csv | tail -n +2 | sort | uniq -c | sort -rn
+
+# Which protocols show up most often?
+cut -d',' -f6 exams.csv | tail -n +2 | sort | uniq -c | sort -rn | head -10
+
+# Any errors today?
+grep -c "ERROR" logs/pipeline-2026-12-04.log
+```
+
+`cut -d',' -f7` splits on commas and takes field 7. `tail -n +2` skips the header. `uniq -c` counts adjacent duplicates, so it must follow `sort`. That sort-before-uniq rule trips up everyone once.
+
+## Redirection and exit codes
+
+```bash title="terminal"
+python load.py > load.out 2> load.err    # stdout and stderr to separate files
+python load.py >> history.log            # append instead of overwrite
+python load.py && echo "OK"              # only run echo if load.py exited 0
+python load.py || echo "FAILED"          # only run echo if it exited non-zero
+echo $?                                  # exit code of the last command
+```
+
+Exit codes are how orchestrators decide whether to retry. A Python script that catches every exception and exits 0 will look successful to Airflow while writing nothing. That is a real bug, and Module 4 fixes it properly.
+
+## Environment variables
+
+```bash title="terminal"
+export PGUSER=iodp
+export PGPASSWORD=iodp          # fine for local dev, never for production
+env | grep PG                   # inspect
+printenv PGUSER
+```
+
+Configuration belongs in environment variables, not in code. Your pipeline will run in at least three places (laptop, CI, production) with different credentials and hostnames, and the code must be identical in all three.
+
+A local `.env` file, loaded by Docker Compose or your app, keeps these out of Git:
+
+```bash title=".env.example"
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=warehouse
+PGUSER=iodp
+PGPASSWORD=change-me
+RAW_DIR=./data/raw
+```
+
+Commit `.env.example`. Never commit `.env`.
+
+## Paths that work everywhere
+
+```bash title="terminal"
+~/projects/iodp           # home-relative, portable on your machine
+./data/raw                # relative to the current directory
+"$HOME/projects/iodp"     # quoted, safe with spaces
+```
+
+Hate absolute paths like `/c/Users/Darre/projects/iodp` in a script. They work on exactly one computer. The moment the code runs in a container or CI, they fail.
+
+## A five-minute drill
+
+Do this without copy-pasting, from memory, then check yourself:
+
+1. Create `~/de501-drill/data` and `~/de501-drill/logs`.
+2. Write ten lines to `data/sample.csv` using a heredoc.
+3. Count the lines and print the first three.
+4. Count how many lines contain the word `MRI`.
+5. Append the output of that count to `logs/drill.log`.
+
+```bash title="terminal"
+mkdir -p ~/de501-drill/{data,logs}
+cd ~/de501-drill
+printf 'id,modality,room\n1,MRI,A\n2,MRI,B\n3,CT,A\n' > data/sample.csv
+wc -l < data/sample.csv
+head -n 3 data/sample.csv
+grep -c MRI data/sample.csv >> logs/drill.log
+cat logs/drill.log
+```
+
+## Key takeaways
+
+- Fifteen commands cover daily operations: `pwd ls cd mkdir cp mv rm head tail grep find wc cat less`.
+- Pipes compose small tools; `sort | uniq -c` is a fast profiling habit.
+- Exit codes are the contract with your orchestrator. Non-zero on failure, always.
+- Configuration goes in environment variables, paths stay relative.
+
+=== m01l2 | Git and GitHub without fear | 24
+
+## The mental model that makes Git click
+
+Git stores **snapshots** of your project, not diffs. Each commit is a full snapshot plus a pointer to its parent. A branch is just a movable label pointing at a commit. `HEAD` is a pointer to where you are right now.
+
+Three places a change can be:
+
+```
+working directory  →  staging area  →  repository (commits)
+                 add             commit
+```
+
+That is the whole reason `git add` exists: it lets you choose *which* of your edits go into the next snapshot. Reviewing a diff before you commit is a habit, not a formality — it is how you avoid committing a password or a 200 MB CSV.
+
+## The daily loop
+
+```bash title="terminal"
+git status                 # what changed, what is staged
+git diff                   # exactly what changed, line by line
+git add ingestion/load.py  # stage one file (not `git add .` by reflex)
+git diff --staged          # review what you are about to record
+git commit -m "Add idempotent upsert to exam loader"
+git log --oneline -n 10
+```
+
+A good commit message completes this sentence: *"Applied, this commit will …"*. Keep the subject under ~60 characters, imperative mood, no full stop. If you need a paragraph, leave a blank line after the subject and write one.
+
+## Branches
+
+```bash title="terminal"
+git switch -c feat/incremental-exams     # create and move to a branch
+# ...work, commit...
+git switch main
+git merge feat/incremental-exams
+git branch -d feat/incremental-exams     # delete when merged
+```
+
+Even working alone, branch for anything that takes more than an hour. It keeps `main` in a state you could demo, and it teaches the workflow you will use on a team.
+
+## Undo, without panic
+
+| Situation | Command | What happens |
+| --- | --- | --- |
+| Unstaged edit you want gone | `git restore file.py` | Discards working-directory changes |
+| Staged but not committed | `git restore --staged file.py` | Unstages, keeps the edit |
+| Last commit message is wrong | `git commit --amend -m "Better message"` | Rewrites the last commit (only if unpushed) |
+| Committed something bad, already pushed | `git revert <sha>` | Creates a new commit that undoes it — the safe, cooperative undo |
+| Want to uncommit but keep changes | `git reset --soft HEAD~1` | Moves the branch back, leaves changes staged |
+
+`git reset --hard` throws work away permanently. It is in the tool, and you should know it exists, but for anything shared use `revert`.
+
+## Remotes and pull requests
+
+```bash title="terminal"
+git remote add origin git@github.com:you/iodp.git
+git push -u origin main          # first push sets upstream
+git push                         # afterwards
+git pull --rebase                # get others' work, replay yours on top
+```
+
+A pull request is a request to merge a branch, with a diff and a conversation attached. On a solo project, open PRs anyway — from a feature branch into `main`, with a two-line description of what and why. Your own PR history is portfolio evidence that you work in reviewable increments.
+
+> [!tip] SSH keys, once
+> `ssh-keygen -t ed25519 -C "you@example.com"`, then paste `~/.ssh/id_ed25519.pub` into GitHub → Settings → SSH keys. After that, no password prompts and no token expiry surprises.
+
+## .gitignore for data projects
+
+```gitignore title=".gitignore"
+.env
+.venv/
+__pycache__/
+*.pyc
+data/raw/
+data/processed/
+*.duckdb
+*.parquet
+target/
+logs/
+.DS_Store
+airflow/logs/
+```
+
+Rule of thumb: **code and configuration in Git; data and secrets out of it.** Repos that contain 400 MB of CSVs are unusable for review, and credentials in history are compromised even after deletion. If you ever commit a secret, rotate it — deleting the commit is not enough.
+
+## What not to commit, ever
+
+- `.env`, credentials, connection strings with passwords
+- Database dumps or extracts with real identifiers (in healthcare, this can be a reportable breach)
+- Virtual environments, `node_modules`, `target/`
+- Editor and OS files
+
+## Reading a repository
+
+Before you trust an unfamiliar repo, run:
+
+```bash title="terminal"
+git log --oneline -n 20
+git shortlog -sn
+```
+
+You learn its size, its cadence, who does the work, and whether commit messages are meaningful — a decent proxy for whether the project is maintained. In interviews, a tidy history with small focused commits reads as professional.
+
+## Drill
+
+1. Create `~/de501-drill`, `git init`, add a `README.md` with one line, commit.
+2. Create a branch `feat/notes`, add `docs/notes.md`, commit twice.
+3. Merge it into `main`. Look at `git log --graph --oneline --all`.
+4. Make a deliberate mistake: edit a file, `git restore` it, confirm it is gone.
+5. Push to a new GitHub repo.
+
+## Key takeaways
+
+- Commits are snapshots; branches are movable labels; `HEAD` is where you are.
+- Stage deliberately and review `git diff --staged` before every commit.
+- `revert` for shared history, `reset --soft` for local reshuffling, `restore` for stray edits.
+- Data and secrets stay out of Git — no exceptions.
+
+=== m01l3 | Docker: containers you can throw away | 26
+
+## The problem containers solve
+
+Your laptop has Python 3.12.2, Postgres 16, a particular locale, and a `PATH` full of leftovers from old projects. Production has something else. "It works on my machine" is the gap between those two facts.
+
+A container packages an application with its dependencies into an isolated filesystem and runs it as a process on your machine's kernel. Same image, same behaviour, anywhere Docker runs. For data work this matters enormously: you need Postgres 16 with a specific extension, Airflow with the right providers, and a BI tool — installed, configured, and deletable in one command.
+
+## Image vs container vs volume
+
+| Thing | Analogy | Reality |
+| --- | --- | --- |
+| Image | A recipe | Immutable, layered filesystem built from a Dockerfile |
+| Container | A cooked meal | A running process with a writable layer on top of the image |
+| Volume | A lunchbox | Persistent storage that outlives the container |
+| Compose | A meal plan | A file describing several containers and how they connect |
+
+Delete a container and its data is gone — unless that data lives in a volume.
+
+## The commands you will actually type
+
+```bash title="terminal"
+docker ps                          # running containers
+docker ps -a                       # including stopped
+docker logs -f iodp-postgres       # follow logs (ctrl-c to exit)
+docker exec -it iodp-postgres bash # shell inside a container
+docker images                      # local images and sizes
+docker stop iodp-postgres && docker rm iodp-postgres
+docker system df                   # where disk is going
+```
+
+If your disk fills up, it is almost always old images and stopped containers. `docker system prune` reclaims it, carefully.
+
+## Compose is the unit of a local stack
+
+Rather than remembering a four-line `docker run`, describe the stack:
+
+```yaml title="docker-compose.yml"
+services:
+  postgres:
+    image: postgres:16
+    container_name: iodp-postgres
+    environment:
+      POSTGRES_USER: iodp
+      POSTGRES_PASSWORD: iodp
+      POSTGRES_DB: warehouse
+    ports:
+      - "5432:5432"          # host:container
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro   # runs *.sql on first start
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iodp -d warehouse"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  pgdata:
+```
+
+```bash title="terminal"
+docker compose up -d          # start in the background
+docker compose ps             # health status
+docker compose logs -f postgres
+docker compose exec postgres psql -U iodp -d warehouse
+docker compose down           # stop, keep volume
+docker compose down -v        # stop, delete data
+```
+
+Port mapping deserves a second look. `"5432:5432"` means "listen on my machine's 5432, forward to the container's 5432". If something else on your machine already uses 5432 (often a local Postgres), change the left side to `"5433:5432"` and connect on 5433. That one-line change fixes a surprising number of "connection refused" afternoons.
+
+> [!warn] Healthchecks are not decoration
+> `docker compose up -d` returns before Postgres is ready to accept connections. That is why the compose file has a healthcheck, and why your loader should retry the first connection instead of dying. Airflow's `docker compose` file uses `depends_on: condition: service_healthy` for the same reason.
+
+## Init scripts
+
+Files in `/docker-entrypoint-initdb.d` run **once**, when the data directory is empty. This is perfect for creating schemas:
+
+```sql title="sql/01_init.sql"
+create schema if not exists raw;
+create schema if not exists staging;
+create schema if not exists marts;
+```
+
+They will not re-run after `docker compose restart`. To apply a change, either run the SQL manually or `docker compose down -v` and start fresh — which is exactly why your pipeline must never depend on hand-run SQL for its normal operation.
+
+## Writing your own image
+
+You will mostly use published images, but reading a Dockerfile is required literacy:
+
+```dockerfile title="Dockerfile"
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# copy dependency metadata first: this layer caches until deps change
+COPY pyproject.toml uv.lock ./
+RUN pip install --no-cache-dir uv && uv sync --frozen --no-dev
+
+COPY src/ ./src/
+
+ENV PYTHONUNBUFFERED=1
+CMD ["python", "-m", "iodp_ingest.load"]
+```
+
+Layer order is the performance trick: copy what changes rarely first, so a code edit does not reinstall dependencies. `PYTHONUNBUFFERED=1` makes logs appear immediately instead of being buffered until the process exits — mandatory in a scheduled job whose logs you read from `docker logs`.
+
+## Common failure modes
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `port is already allocated` | Host port in use | Change the left side of the mapping |
+| `connection refused` right after `up` | Container not ready | Wait for healthcheck; retry in code |
+| Cannot reach `localhost:5432` from another container | Inside the network, use the service name | `postgres:5432`, not `localhost:5432` |
+| Code changes do nothing | Image built from old context | `docker compose up -d --build` |
+| Data vanished after `down -v` | Volume deleted | Do not pass `-v` unless you mean it |
+
+The `localhost` trap catches everyone: inside a container, `localhost` is *that container*. Services talk to each other by service name on the compose network.
+
+## Key takeaways
+
+- Images are recipes, containers are running instances, volumes are persistence.
+- Compose is how a local multi-service stack is described and shared.
+- Healthchecks and retries exist because startup is not instant.
+- Inside a compose network, use service names, not `localhost`.
+
+=== m01l4 | Lab: scaffold the project repo | 22
+
+## Goal
+
+Create the repository skeleton for IODP, with Git history, a compose file, a README that already explains the project, and a Makefile so common commands are one word. By the end you will have pushed it to GitHub.
+
+> [!lab] Time and output
+> About 30–40 minutes. Output: a GitHub repository named `iodp` with five commits and a passing `docker compose up`.
+
+## Step 1 — Create the structure
+
+```bash title="terminal"
+mkdir -p ~/projects/iodp && cd ~/projects/iodp
+git init
+mkdir -p ingestion/src/iodp_ingest ingestion/tests
+mkdir -p dbt/models/staging dbt/models/marts dbt/tests
+mkdir -p airflow/dags docs sql data/raw data/processed
+```
+
+## Step 2 — .gitignore before anything else
+
+```gitignore title=".gitignore"
+.env
+.venv/
+__pycache__/
+*.pyc
+data/raw/
+data/processed/
+*.duckdb
+*.parquet
+target/
+dbt/target/
+dbt/logs/
+airflow/logs/
+.DS_Store
+.vscode/
+```
+
+Create it first, so you cannot accidentally commit your first dataset.
+
+## Step 3 — README that says what and why
+
+```markdown title="README.md"
+# IODP — Imaging Operations Data Platform
+
+A local, end-to-end data platform for MRI department operations data:
+Python ingestion → PostgreSQL → dbt models → Airflow orchestration → Metabase dashboard.
+
+## Status
+Week 1: repository scaffolded. Pipeline under construction.
+
+## Planned stack
+PostgreSQL 16 · Python 3.12 (uv) · dbt-core · Apache Airflow 2.x · Metabase · Docker Compose
+
+## Quick start (once built)
+    make up        # start Postgres, Airflow, Metabase
+    make pipeline  # run ingestion + dbt build
+    open http://localhost:3000
+
+## Data
+Synthetic, generated with a fixed seed. No patient data, no PHI.
+
+## Design notes
+See `docs/decisions.md`.
+```
+
+A README written on day one is a project plan. A README written on the last day is an apology. Write it now and update it as you go — it is also the document hiring managers read first.
+
+## Step 4 — Compose and Makefile
+
+Use the compose file from Module 0, keeping Postgres for now. Add a Makefile so nobody has to remember flags:
+
+```makefile title="Makefile"
+.PHONY: up down logs psql reset
+
+up:
+	docker compose up -d
+	@echo "waiting for postgres..."
+	@until docker compose exec -T postgres pg_isready -U iodp -d warehouse >/dev/null 2>&1; do sleep 1; done
+	@echo "ready: postgresql://iodp:iodp@localhost:5432/warehouse"
+
+down:
+	docker compose down
+
+logs:
+	docker compose logs -f
+
+psql:
+	docker compose exec postgres psql -U iodp -d warehouse
+
+reset:
+	docker compose down -v
+	docker compose up -d
+```
+
+Makefile recipes need **tabs**, not spaces. If `make up` says "missing separator", that is why.
+
+## Step 5 — Decisions log
+
+```markdown title="docs/decisions.md"
+# Decisions
+
+## 2026-12-04 — Postgres as the local warehouse
+Chose Postgres 16 over DuckDB for the main build because it forces realistic
+constraints, permissions and concurrency, and because the SQL transfers to
+Snowflake/BigQuery with minor edits. DuckDB remains the fallback for quick
+local analysis.
+
+## 2026-12-04 — Synthetic data only
+No PHI in this repository. The generator uses a fixed seed so results are
+reproducible and diffs are meaningful.
+
+## Open question
+Incremental vs full refresh for fct_exams — decide after measuring daily volume.
+```
+
+Three lines per decision, dated. This file becomes interview material: it proves you made choices rather than following a tutorial.
+
+## Step 6 — First five commits
+
+Make them small and meaningful:
+
+```bash title="terminal"
+git add .gitignore
+git commit -m "Add gitignore excluding data, secrets and build output"
+
+git add README.md
+git commit -m "Add project README with scope and planned stack"
+
+git add docker-compose.yml Makefile sql/
+git commit -m "Add Postgres service, init schemas and make targets"
+
+git add docs/decisions.md
+git commit -m "Record initial architecture decisions"
+
+git add .
+git commit -m "Scaffold ingestion, dbt and airflow directories"
+```
+
+## Step 7 — Prove it runs, then push
+
+```bash title="terminal"
+make up
+make psql
+```
+
+```sql
+select schema_name from information_schema.schemata order by 1;
+```
+
+You should see `raw`, `staging` and `marts` alongside the defaults.
+
+Create an empty repository on GitHub (no README, no .gitignore), then:
+
+```bash title="terminal"
+git remote add origin git@github.com:<you>/iodp.git
+git push -u origin main
+```
+
+## Prove it
+
+- [ ] `git log --oneline` shows five commits with imperative messages
+- [ ] `make up` reaches "ready: postgresql://…"
+- [ ] `\dn` in psql lists raw, staging, marts
+- [ ] `.env` (when you create one later) is ignored: `git check-ignore -v .env`
+- [ ] The GitHub repo renders your README
+
+> [!tip] Common failure: `make` uses spaces
+> Reopen the Makefile, enable whitespace rendering in your editor, and replace leading spaces with real tabs on every recipe line.
+
+## Key takeaways
+
+- Repository layout is a contract with your future self.
+- A Makefile turns tribal knowledge into two-word commands.
+- Small commits with real messages are professional evidence.
+- Writing the README and decisions log first keeps the project honest.

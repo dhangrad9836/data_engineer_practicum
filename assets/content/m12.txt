@@ -1,0 +1,493 @@
+=== m12l1 | The cloud, for data engineers | 24
+
+## Map your local stack to the cloud
+
+| Local (this course) | AWS | GCP | Azure |
+| --- | --- | --- | --- |
+| `data/raw/` folder | S3 | Cloud Storage | Blob Storage |
+| Postgres in Docker | RDS / Redshift / Athena | Cloud SQL / BigQuery | Flexible Server / Synapse |
+| Airflow in Docker | MWAA | Composer | Data Factory / Airflow on AKS |
+| dbt locally | dbt Cloud or self-hosted | same | same |
+| Metabase in Docker | ECS/Fargate + RDS metadata | Cloud Run | Container Apps |
+| `.env` file | Secrets Manager / SSM | Secret Manager | Key Vault |
+| `docker compose` | Terraform / CloudFormation | Terraform / Deployment Manager | Bicep / Terraform |
+
+Nothing conceptual changes. What changes: identity, network boundaries, cost per query, and the fact that you can no longer `docker compose down` to fix a mistake.
+
+## The three storage layers in the cloud
+
+**Object storage (S3/GCS/Blob)** is where raw lives. Cheap, durable, effectively infinite, and the reason ELT works: you can always replay.
+
+```
+s3://iodp-raw/exams/dt=2026-12-04/part-0001.csv
+s3://iodp-raw/scanner_events/dt=2026-12-04/part-0001.jsonl
+```
+
+Date-partitioned paths (`dt=YYYY-MM-DD`) are the convention because every query engine can prune on them. Two rules: never modify an object in place (write a new one), and never rely on folder listings as a database.
+
+**Managed warehouses** are where you transform. Snowflake, BigQuery, Redshift, Databricks. They separate storage from compute, which changes the cost model completely: you pay for bytes scanned (BigQuery) or warehouse-seconds (Snowflake/Redshift).
+
+**Managed orchestration** (MWAA, Composer, Dagster Cloud) removes the "who patches the scheduler" problem and adds "you cannot ssh in". Keep DAGs in Git and treat the environment as disposable.
+
+## Cost: the thing that gets juniors in trouble
+
+```sql title="the expensive mistake"
+select * from big_table a join big_table b on a.key = b.key;   -- cartesian-ish, scanned twice
+```
+
+Practical cost controls:
+
+- **Partition and cluster** large tables on the columns you filter by. In BigQuery, an unpartitioned full scan of a 5 TB table costs real money per query.
+- **Select columns explicitly.** `SELECT *` on a columnar store reads everything.
+- **Materialise expensive intermediates** rather than recomputing them in every dashboard query.
+- **Set query budgets and alerts.** Every provider has cost controls; enable them on day one.
+- **Kill unused pipelines.** The nightly job nobody queries is pure cost.
+
+In an interview, "I partitioned by date and reduced a dashboard's scan by 90%" is a concrete, credible answer. "I optimised costs" is not.
+
+## Identity and access
+
+- Never use a personal account for a pipeline. Use a service account / IAM role with the minimum permissions.
+- Separate read and write credentials; the BI tool gets read-only.
+- Prefer short-lived credentials (workload identity, instance roles) over long-lived keys in environment variables.
+- In a hospital, the cloud account is likely under a Business Associate Agreement (BAA) — know whether the service you want is covered before putting PHI in it.
+
+## What to say when asked "how would you run this for real?"
+
+A strong answer maps each local component to a managed one, then names the operational changes:
+
+1. Raw lands in object storage, partitioned by date, written by a containerised loader on a schedule.
+2. Transformations run as dbt against a managed warehouse, in a dedicated schema per environment.
+3. The orchestrator (MWAA/Composer) triggers ingestion, `dbt build`, snapshots and a publish step, with alerting into Slack/PagerDuty.
+4. BI reads only from marts with a read-only service account.
+5. CI runs `dbt build --select state:modified+` against a throwaway schema on every pull request.
+6. Secrets in the provider's secret manager; infrastructure in Terraform; logs shipped to the provider's log service.
+
+That answer demonstrates the whole system, not a list of products.
+
+## Key takeaways
+
+- Object storage for raw, managed warehouse for transforms, managed scheduler for orchestration.
+- Partition by date and select columns explicitly; cost is a design property.
+- Service accounts, least privilege, short-lived credentials.
+- Know the compliance boundary before storing regulated data in any cloud service.
+
+=== m12l2 | CI/CD and environments | 24
+
+## Why data projects need CI
+
+A dbt change is code. It can break a dashboard, violate a grain, or silently change a metric's definition. Without CI, the first person to notice is the operations manager at 07:00.
+
+CI gives you: a build on a throwaway database, tests on every model you changed, and a diff a reviewer can read before merge.
+
+## Environments
+
+| Environment | Purpose | Data |
+| --- | --- | --- |
+| dev (yours) | Iteration | Small sample or full synthetic |
+| ci | PR validation | Ephemeral, built from seeds/fixtures |
+| staging | Pre-production check | Production-shaped, refreshed |
+| prod | Serves dashboards | Real |
+
+In dbt, environments are `target`s. The same code builds into `dev_staging`, `prod_staging` or `ci_42_staging` based on the profile. This is why `ref()` resolves — never hard-code a schema in a model.
+
+```yaml title="profiles.yml (multiple targets)"
+iodp:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('PGHOST', 'localhost') }}"
+      user: "{{ env_var('PGUSER', 'iodp') }}"
+      password: "{{ env_var('PGPASSWORD') }}"
+      dbname: warehouse
+      schema: dev
+      threads: 4
+    ci:
+      type: postgres
+      host: "{{ env_var('PGHOST', 'localhost') }}"
+      user: "{{ env_var('PGUSER', 'postgres') }}"
+      password: "{{ env_var('PGPASSWORD', 'postgres') }}"
+      dbname: warehouse_ci
+      schema: "ci_{{ env_var('CI_RUN_ID', '0') }}"
+      threads: 2
+```
+
+## A GitHub Actions workflow that actually tests something
+
+```yaml title=".github/workflows/ci.yml"
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: warehouse_ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      PGHOST: localhost
+      PGPORT: 5432
+      PGDATABASE: warehouse_ci
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      CI_RUN_ID: ${{ github.run_id }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.5.x"
+
+      - name: Install python deps
+        working-directory: ingestion
+        run: uv sync --frozen
+
+      - name: Generate small dataset
+        working-directory: ingestion
+        run: uv run iodp-generate --out ../data/raw --exams 20000 --events 2000
+
+      - name: Create schemas and seed reference data
+        run: |
+          psql -c "create schema if not exists raw; create schema if not exists staging; create schema if not exists marts;"
+          psql -f sql/02_seed_exams.sql || true
+          psql -f sql/03_seed_reference.sql
+
+      - name: Load raw
+        working-directory: ingestion
+        run: uv run iodp-load --raw-dir ../data/raw
+
+      - name: Python tests
+        working-directory: ingestion
+        run: uv run pytest -q
+
+      - name: dbt deps
+        working-directory: dbt
+        run: uv run dbt deps --profiles-dir .
+
+      - name: dbt build
+        working-directory: dbt
+        run: uv run dbt build --profiles-dir . --target ci --fail-fast
+```
+
+The `services.postgres` block gives every run a fresh database, so CI cannot corrupt anything. `--fail-fast` stops at the first failure, keeping feedback quick.
+
+## Slim CI with state
+
+Rebuilding every model on every PR gets slow. Slim CI compares against the last production manifest and builds only what changed, plus descendants:
+
+```bash title="terminal"
+# local
+uv run dbt build --select state:modified+ --defer --state ./prod-artifacts
+
+# CI (download prod manifest first, then)
+uv run dbt build --profiles-dir . --target ci \
+  --select state:modified+ --defer --state ./prod-artifacts --fail-fast
+```
+
+`--defer` resolves unmodified models against the production manifest instead of building them. That is how a 400-model project gets a two-minute PR check.
+
+Store `manifest.json` as a build artefact from your production run. In GitHub Actions that is a `download-artifact`/`upload-artifact` pair.
+
+## Deployment is a different decision
+
+CI validates; deployment changes production. Keep them separate, and keep deployment deliberate:
+
+- Merge to `main` → build into a `staging` target automatically.
+- Publish to `prod` → a manual approval, a tag, or a scheduled window.
+- Migrations and `--full-refresh` → never automatic, always announced.
+
+Your Airflow DAG is the production runner in this course. In a real team it is often the same code with a `prod` profile and a production connection.
+
+## Secrets in CI
+
+```yaml title="usage"
+      - name: dbt build
+        env:
+          PGPASSWORD: ${{ secrets.PROD_PGPASSWORD }}
+```
+
+Never echo a secret; never put it in a URL that gets logged; prefer short-lived tokens when the provider supports OIDC (`permissions: id-token: write`). A leaked CI secret is a production incident.
+
+## Pre-commit: cheap consistency
+
+```yaml title=".pre-commit-config.yaml"
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.7.0
+    hooks:
+      - id: ruff
+      - id: ruff-format
+  - repo: https://github.com/sqlfluff/sqlfluff
+    rev: 3.1.0
+    hooks:
+      - id: sqlfluff-lint
+        args: [--dialect, postgres]
+```
+
+Formatting noise in reviews hides real problems. Automate it once and stop discussing it.
+
+## Key takeaways
+
+- Environments are dbt targets, not copied folders.
+- CI runs on a throwaway database: generate data, load, build, test.
+- Slim CI (`state:modified+ --defer`) keeps PR feedback fast.
+- CI validates; production deployment is a separate, deliberate step.
+- Secrets from the CI secret store, never in the repo or a logged URL.
+
+=== m12l3 | Security, PII, and healthcare data | 22
+
+## The rule that governs everything
+
+**Minimum necessary.** Collect the least data, for the shortest time, visible to the fewest people, that still answers the question. Every design decision in this lesson follows from that sentence.
+
+For IODP, the honest answer is that operations analytics needs *no* direct identifiers at all: no name, no MRN, no date of birth, no free-text notes. A hashed patient id and a date are enough to count exams and measure duration.
+
+## Identifiers, ranked by risk
+
+| Type | Example | Handling |
+| --- | --- | --- |
+| Direct identifiers | Name, MRN, address, phone | Do not collect for analytics |
+| Quasi-identifiers | DOB, ZIP, exam date, rare diagnosis | Generalise or aggregate |
+| Sensitive attributes | Diagnosis, pregnancy, HIV status | Need a specific purpose and strict access |
+| Operational | Room, protocol, duration, status | Low risk; still access-controlled |
+| Derived | Hashed ids, age bands | Low risk if hashing is done properly |
+
+The dangerous category is **quasi-identifiers in combination**: date of birth + ZIP + exam date + rare protocol can identify a person even with no name present.
+
+## Hashing is not de-identification
+
+```python title="hashing.py"
+import hashlib
+
+def patient_key(mrn: str, salt: str) -> str:
+    return hashlib.sha256((salt + mrn).encode()).hexdigest()[:24]
+```
+
+Two things this does: it lets you count distinct patients without storing the MRN, and it is *pseudonymisation*, not anonymisation. With a known MRN list, anyone can brute-force the mapping — real MRNs have low entropy. Keep the salt in a secret manager, and treat the hashed id as sensitive.
+
+For a public portfolio, do not use hashed real identifiers at all. Use synthetic ids. That is what your generator does, and it is why the capstone can live on GitHub.
+
+## Practical controls for a pipeline
+
+| Control | Implementation |
+| --- | --- |
+| Least-privilege DB roles | Separate read-only BI role, write role for the loader only |
+| Secrets | Environment variables / secret manager, never in Git or logs |
+| Encryption | At rest (provider default) and in transit (TLS) |
+| Audit | Query and access logs retained; who read which table |
+| Retention | Raw extracts dropped after N days; document N |
+| Column-level restrictions | Views exposing only safe columns, or warehouse masking policies |
+| Network | Private subnets, no public database endpoints |
+
+```sql title="roles.sql"
+create role iodp_loader login password :'loader_pw';
+grant usage on schema raw to iodp_loader;
+grant insert, delete on all tables in schema raw to iodp_loader;
+
+create role iodp_bi login password :'bi_pw';
+grant usage on schema marts to iodp_bi;
+grant select on all tables in schema marts to iodp_bi;
+revoke all on schema raw from iodp_bi;
+```
+
+Two roles, two purposes. The BI tool physically cannot read the raw layer, so a mistake in a saved question cannot expose it.
+
+## Logs are a data leak vector
+
+```python title="bad_logging.py"
+log.info("loading row %s", row)          # dumps every field, forever
+log.info("connecting with %s", dsn)       # dumps the password
+```
+
+Log counts and identifiers you have decided are safe. Never log whole rows from a clinical source, never log a connection string, and configure your logger to redact keys named `password`, `token`, `secret`, `authorization`.
+
+## If you handle real PHI at work
+
+- Confirm the environment is covered by a Business Associate Agreement.
+- Use only approved services for storage and processing; personal accounts are never acceptable.
+- No PHI on laptops, in email, in Slack, in screenshots, or in a public repo.
+- Access is role-based, reviewed, and revoked when someone leaves.
+- Incidents are reported immediately — a breach has legal timelines.
+
+## For your portfolio specifically
+
+- Synthetic data only, generated from a documented script.
+- Say so loudly in the README: "All data is synthetic; no PHI is present."
+- Do not include screenshots of real hospital systems.
+- Demonstrate the controls anyway: read-only roles, no secrets in Git, de-identification rationale. That proves security awareness without needing real data.
+
+## Key takeaways
+
+- Minimum necessary: collect less, keep it briefly, restrict access.
+- Operations analytics rarely needs identifiers at all.
+- Hashing is pseudonymisation; treat it as sensitive.
+- Separate loader and BI roles; BI reads only marts.
+- Never log rows or connection strings; portfolio projects use synthetic data only.
+
+=== m12l4 | Lab: ship it | 50
+
+## Goal
+
+Make the project shippable: CI that builds and tests on every push, a Dockerfile for your pipeline image, secrets hygiene, and a README a stranger can follow.
+
+> [!lab] Time and output
+> 60–90 minutes. Output: a green GitHub Actions run, `Dockerfile`, `.env.example`, and a README with a working quick start.
+
+## Step 1 — Push and prove CI
+
+Add the workflow from Module 12.2, commit, push, and open the Actions tab. Expect a failure the first time. Fix it — that is the exercise.
+
+Common first failures and their real causes:
+
+| Error | Cause |
+| --- | --- |
+| `psql: command not found` | Ubuntu runners have `psql`; your working directory is wrong |
+| `relation "raw.exams" does not exist` | Seed SQL did not run before the loader |
+| `dbt could not find profile` | `--profiles-dir .` missing, or `profiles.yml` is gitignored (it should be `.example`) |
+| `password authentication failed` | `PGPASSWORD` not in `env:` for that step |
+
+## Step 2 — Dockerfile for the pipeline
+
+```dockerfile title="ingestion/Dockerfile"
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    UV_COMPILE_BYTECODE=1
+
+WORKDIR /app
+
+COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /usr/local/bin/uv
+
+# dependency layer first, so code changes do not reinstall
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY src/ ./src/
+COPY README.md ./
+RUN uv sync --frozen --no-dev
+
+ENV PATH="/app/.venv/bin:$PATH"
+ENTRYPOINT ["python", "-m", "iodp_ingest.load"]
+```
+
+```bash title="terminal"
+docker build -t iodp-ingest:dev ingestion
+docker run --rm --network host -e PGPASSWORD=iodp \
+  -v "$PWD/data:/app/data" iodp-ingest:dev --raw-dir /app/data/raw
+```
+
+`--network host` works on Linux; on Docker Desktop, join the compose network instead:
+
+```bash title="terminal"
+docker run --rm --network iodp_default -e PGPASSWORD=iodp \
+  -e PGHOST=postgres -v "$PWD/data:/app/data" iodp-ingest:dev --raw-dir /app/data/raw
+```
+
+Using your own image (instead of `_PIP_ADDITIONAL_REQUIREMENTS`) cuts Airflow startup from minutes to seconds, and makes the runtime reproducible.
+
+## Step 3 — Secrets audit
+
+```bash title="terminal"
+git log --all -p | grep -iE "password|secret|token" | head -20
+git ls-files | grep -E "\.env$|credentials|\.pem$"
+```
+
+If anything real appears, rotate it now — removing it from history is not enough. Then confirm:
+
+```bash title="terminal"
+git check-ignore -v .env         # must print the .gitignore rule
+```
+
+```bash title=".env.example"
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=warehouse
+PGUSER=iodp
+PGPASSWORD=change-me
+RAW_DIR=./data/raw
+LOG_LEVEL=INFO
+```
+
+## Step 4 — README that passes the stranger test
+
+```markdown title="README.md (structure)"
+# IODP — Imaging Operations Data Platform
+
+One-paragraph summary of what it does and why.
+
+![dashboard](docs/dashboard.png)
+
+## Architecture
+Diagram (the pipeline figure) + one sentence per layer.
+
+## Stack
+Postgres 16 · Python 3.12 (uv) · dbt-core 1.9 · Airflow 2.10 · Metabase · Docker Compose
+
+## Quick start
+    git clone ...
+    cp .env.example .env
+    make up          # postgres, airflow, metabase
+    make seed        # demo data + raw load
+    make pipeline    # dbt build + tests
+    open http://localhost:3000
+
+## Data model
+Link to docs/data_model.md; list the facts and dimensions with grains.
+
+## Tests and quality
+What is tested, what fails closed, where to look when it does.
+
+## Design decisions
+Link to docs/decisions.md. Three bullets: idempotency approach,
+incremental strategy, SCD2 on rooms.
+
+## Limitations
+What this does not do (no PHI, no streaming, no real RIS integration).
+
+## Data
+Synthetic, generated by `iodp-generate` with a fixed seed.
+```
+
+Ask someone (or a fresh terminal) to follow the quick start exactly. Every missing step you fix is one fewer reason for a reviewer to close the tab.
+
+## Step 5 — A release
+
+```bash title="terminal"
+git add .
+git commit -m "Add CI, container image and project README"
+git tag -a v1.0.0 -m "IODP v1: end-to-end pipeline with tests and dashboard"
+git push origin main --tags
+```
+
+A tagged release signals "this is finished", which is exactly what a portfolio needs.
+
+## Prove it
+
+- [ ] GitHub Actions is green on `main` and on a pull request
+- [ ] `docker build` succeeds and the image runs the loader against the compose network
+- [ ] `git log -p | grep` finds no real secrets
+- [ ] `.env` is ignored; `.env.example` is committed
+- [ ] Fresh clone + `make up` + `make pipeline` works on a clean machine
+- [ ] README has architecture, quick start, data model, decisions and limitations
+
+> [!tip] The review test
+> Hand the README to a developer who has never seen the project and watch them run it without asking you anything. The questions they ask are your documentation gaps — write them down and fix them.

@@ -1,0 +1,436 @@
+=== m10l1 | Six dimensions of data quality | 22
+
+## The vocabulary you will use in meetings
+
+| Dimension | Question it answers | Example failure in IODP |
+| --- | --- | --- |
+| **Completeness** | Are all expected rows present? | Only two of three rooms reported yesterday |
+| **Uniqueness** | Is each row one event? | Duplicate accessions after a retry |
+| **Validity** | Do values conform to the domain? | Status `Completed` alongside `completed` |
+| **Accuracy** | Does it reflect reality? | Room swap in the RIS not reflected in analytics |
+| **Consistency** | Do two systems agree? | Exam counts differ between dashboard and RIS report |
+| **Timeliness** | Is it fresh enough to act on? | Marts last built 30 hours ago |
+
+Two more worth naming: **integrity** (foreign keys resolve) and **reasonableness** (a duration of 900 minutes is possible but suspicious).
+
+Being able to say "that is a completeness problem, not an accuracy problem" immediately changes the conversation: completeness is an ingestion bug, accuracy is a source-of-truth problem. Different owners, different fixes.
+
+## Quality is a contract, not a feeling
+
+A dashboard is trusted because someone can answer: what is tested, how stale can it be, who is told when it breaks. Write those three things down.
+
+```markdown title="docs/data_quality.md"
+# Quality contract — IODP marts
+
+| Table | Freshness SLA | Tests | Owner |
+| --- | --- | --- | --- |
+| fct_exams | < 6h old by 07:00 | unique accession, status domain, duration >= 0 | you |
+| mart_room_daily | built daily | utilisation 0–120, one row per room per weekday | you |
+| mart_noshow_rate | built daily | rates 0–100, booked > 0 | you |
+```
+
+That table is also a great interview artefact: it shows you think in terms of contracts.
+
+## Where quality actually fails
+
+Almost every real incident is one of these five:
+
+1. **Silent drift.** A source adds a status value; `accepted_values` was not updated; the value lands in "unknown" and the metric shifts by 3%.
+2. **Volume collapse.** A filter in the source export excluded a room; the pipeline succeeded with half the data.
+3. **Late data.** Yesterday's export arrives at noon; the 07:00 dashboard showed stale numbers with no warning.
+4. **Grain violation.** A join fanned out; counts double; every downstream percentage is subtly wrong.
+5. **Semantic drift.** A field's meaning changes upstream (arrival time becomes scan start); nothing breaks, the numbers just stop meaning what they did.
+
+Only the fourth is caught by schema tests alone. The rest need volume checks, freshness checks and definitions written down.
+
+## The habit that prevents most of it
+
+**Compare against expectations, not just against types.** A `not_null` test tells you the column is populated. It does not tell you that 40% of the rows are missing a `scan_end`, which is a very different situation from 0.04%.
+
+```sql title="psql"
+select
+    count(*)                                                         as rows,
+    round(100.0 * count(*) filter (where scan_end is null) / count(*), 2) as pct_missing_end,
+    round(100.0 * count(*) filter (where room_code is null) / count(*), 2) as pct_missing_room
+from staging.stg_exams;
+```
+
+Run that today and write down the numbers. Those are your baselines; any later run that differs by an order of magnitude is an incident.
+
+> [!tip] Baselines beat thresholds
+> "Row count must be between 400 and 900" is a threshold you invented. "Row count is 612 ± 3% on weekdays, and 90 ± 20% on weekends" is a baseline you measured. Baselines catch real anomalies; thresholds only catch the ones you imagined.
+
+## Quality has a cost
+
+Every test is a query on every build. A thousand tests on a 200-million-row fact is a real bill. The trade-off:
+
+- Test columns that join, filter or feed a metric.
+- Test grains and domains on every table.
+- Test volume and freshness on published marts.
+- Do not test cosmetic columns, and do not test the same invariant five times at five layers.
+
+That judgement — what *not* to test — is the difference between a junior and a senior answer to "how do you approach data quality?"
+
+## Key takeaways
+
+- Name the dimension: completeness, uniqueness, validity, accuracy, consistency, timeliness.
+- A quality contract states freshness, tests and owner per published table.
+- Most incidents are drift, volume collapse, late data, grain violation or semantic drift.
+- Measure baselines and test against them; invented thresholds catch only imagined failures.
+
+=== m10l2 | The data testing pyramid | 24
+
+## Layers, cheapest first
+
+```
+        ┌──────────────────────┐
+        │  Business assertions │  few, expensive, high value
+        ├──────────────────────┤
+        │  Volume / freshness  │  per published mart
+        ├──────────────────────┤
+        │  Singular SQL tests  │  cross-column invariants
+        ├──────────────────────┤
+        │  Generic schema tests│  many, cheap, per column
+        └──────────────────────┘
+```
+
+**Generic tests** (dbt): `unique`, `not_null`, `accepted_values`, `relationships`, `not_null` with a `where` filter. Cheap, declarative, dozens of them.
+
+**Singular tests**: a SQL file returning failing rows. Use for invariants a schema test cannot express — non-overlapping SCD2 intervals, durations ≥ 0, one current row per key.
+
+**Volume and freshness**: row counts within a band, `max(_loaded_at)` below an age. These catch the failure mode that leaves every row valid and the dataset empty.
+
+**Business assertions**: "utilisation cannot exceed 120%", "no-show rate under 25%", "p90 duration under 120 minutes". These encode domain knowledge — and they are the tests that impress domain employers, because they prove you understand the operation, not just the schema.
+
+## Writing them so they run every build
+
+```yaml title="models/marts/_marts.yml"
+models:
+  - name: fct_exams
+    data_tests:
+      - dbt_utils.expression_is_true:
+          expression: "duration_minutes >= 0"
+          config:
+            where: "is_completed"
+    columns:
+      - name: accession_id
+        data_tests:
+          - unique
+          - not_null
+      - name: status
+        data_tests:
+          - accepted_values:
+              values: ['completed', 'cancelled', 'no_show', 'in_progress', 'unknown']
+```
+
+`dbt build` runs models and tests in dependency order, and when a test fails it skips downstream models. That is a **fail-closed** pipeline: bad data cannot reach a mart, because the mart that depends on it never builds.
+
+## Test the thing that broke last time
+
+The best test suite is a list of past incidents, encoded. Every time you fix a bug, add the test that would have caught it. Over a year you get a suite that is small, fast and genuinely protective — instead of a generic checklist nobody trusts.
+
+Add a comment with the date and reason:
+
+```sql title="tests/assert_no_double_counted_exams.sql"
+-- Added 2026-11-18: a rescheduled export produced duplicate accession_ids,
+-- inflating daily counts by ~4%. Unique test on staging missed it because
+-- the duplicate had a different _source_file.
+select accession_id
+from {{ ref('fct_exams') }}
+group by accession_id
+having count(*) > 1
+```
+
+## Where each test belongs
+
+| Question | Test | Layer |
+| --- | --- | --- |
+| Is the key unique? | `unique` | staging and marts |
+| Is a required value present? | `not_null` | staging |
+| Is the domain closed? | `accepted_values` | staging |
+| Does the foreign key resolve? | `relationships` | marts |
+| Is the arithmetic possible? | singular test | marts |
+| Is the volume plausible? | singular volume test | marts |
+| Is the data fresh? | `source freshness` + gate | pipeline |
+| Is the business rule true? | singular assertion | marts |
+
+## Anti-patterns
+
+- **Testing everything at every layer.** The same `unique` on the same key in staging, marts and the mart aggregate is three scans for one guarantee happen once.
+- **Tests that always pass.** A test with a `where` clause that excludes the failing rows is worse than no test, because it creates false confidence.
+- **`severity: warn` everywhere.** If every test warns, nothing fails, and the pipeline ships bad data with a tidy log.
+- **No `store_failures`.** You will want the failing rows, not just the count.
+- **Testing after publishing.** Order matters: gate before the dashboard refreshes, not after.
+
+## Key takeaways
+
+- Many cheap schema tests, a few singular invariants, a volume gate and a handful of business assertions.
+- `dbt build` fails closed: a failed test stops downstream models.
+- Encode past incidents as tests, with a dated comment.
+- Warn is for known, tolerated issues; error is for anything that produces a wrong number.
+
+=== m10l3 | Freshness, volume, anomalies | 20
+
+## Freshness: the SLA nobody writes down
+
+"Data is fresh if the newest record is younger than the promise." For IODP: marts must be under 6 hours old at 07:00, so `max(_loaded_at)` must be later than 01:00.
+
+```yaml title="models/staging/_sources.yml"
+sources:
+  - name: raw
+    schema: raw
+    loaded_at_field: _loaded_at
+    freshness:
+      warn_after: { count: 26, period: hour }
+      error_after: { count: 50, period: hour }
+```
+
+```bash title="terminal"
+uv run dbt source freshness
+```
+
+Then gate in Airflow:
+
+```python title="freshness_gate.py"
+def freshness_gate(**context) -> None:
+    import psycopg, os
+    with psycopg.connect(...) as conn:
+        age_hours = conn.execute(
+            "select extract(epoch from (now() - max(_loaded_at)))/3600 from raw.exams"
+        ).fetchone()[0]
+    if age_hours is None or age_hours > 26:
+        raise AirflowException(f"raw.exams is stale: {age_hours:.1f}h old")
+```
+
+Two levels is right: `warn` gives you time to act, `error` stops publication. One level means you either alert too late or page for a blip.
+
+## Volume: the check that catches a half-empty file
+
+```sql title="tests/assert_daily_volume_band.sql"
+with daily as (
+    select (scan_start at time zone 'America/New_York')::date as day,
+           count(*) as exams
+    from {{ ref('fct_exams') }}
+    where is_completed and scan_start is not null
+    group by 1
+),
+stats as (
+    select avg(exams) as mean_exams, stddev_pop(exams) as sd
+    from daily
+)
+select d.day, d.exams, s.mean_exams
+from daily d cross join stats s
+where d.exams < s.mean_exams * 0.5      -- a day with less than half the mean
+   or d.exams > s.mean_exams * 1.8
+order by d.day
+```
+
+Careful: a test that fails on *historical* anomalies will always fail until you fix history. Options: filter to recent days (`where day >= current_date - 7`), or set `severity: warn` and monitor. Choose deliberately and document it.
+
+## Anomaly detection without a platform
+
+You do not need a machine-learning observability product to catch most incidents. Three cheap signals:
+
+1. **Day-over-day change.** `abs(today - yesterday) > 30%` → investigate.
+2. **Null-rate change.** `pct_null(scan_end)` jumping from 0.1% to 12% means upstream broke.
+3. **Distribution shift.** p90 duration moving 20% in a day is a protocol or source change, not noise.
+
+```sql title="anomaly.sql"
+with daily as (
+    select (scan_start at time zone 'America/New_York')::date as day,
+           count(*) as exams,
+           round(100.0 * count(*) filter (where scan_end is null) / count(*), 2) as pct_missing_end
+    from {{ ref('fct_exams') }}
+    group by 1
+),
+lagged as (
+    select *, lag(exams) over (order by day) as prev_exams,
+              lag(pct_missing_end) over (order by day) as prev_missing
+    from daily
+)
+select day, exams, prev_exams, pct_missing_end, prev_missing
+from lagged
+where prev_exams is not null
+  and (abs(exams - prev_exams)::numeric / prev_exams > 0.3
+       or pct_missing_end - coalesce(prev_missing, 0) > 5)
+```
+
+That is a 20-line anomaly detector. In an interview, "I implemented volume and null-rate deltas and alerted on 30% swings" is a concrete, defensible answer; "we used an observability platform" is not, unless you operated it.
+
+## Alert fatigue is a data problem too
+
+A pipeline that alerts three times a week for known noise trains everyone to ignore it. Then the real failure goes unnoticed for two days.
+
+Rules that keep alerts meaningful:
+- Every alert has an owner and a documented first action.
+- Known-tolerated issues are `warn`, not pages.
+- One alert per incident, not one per failed task (aggregate on DAG failure).
+- If an alert fires and the right action is "ignore", delete the alert.
+
+## What to monitor on the pipeline itself
+
+| Signal | Where | Why |
+| --- | --- | --- |
+| Run duration trend | Airflow | Slow leaks precede timeouts |
+| Task retries | Airflow | Rising retries mean a flaky dependency |
+| Row counts per run | Your gate | The single most useful quality metric |
+| Freshness of marts | Freshness check | The promise you made to consumers |
+| Test failures | dbt | Definitions drifting |
+
+## Key takeaways
+
+- Freshness needs two levels: warn early, error before publishing.
+- Volume bands catch half-empty loads that pass every schema test.
+- Day-over-day deltas and null-rate shifts are cheap, effective anomaly detection.
+- Every alert needs an owner and an action, or it trains people to ignore alerts.
+
+=== m10l4 | Lab: build the quality gate | 45
+
+## Goal
+
+Add a fail-closed quality gate to the pipeline: dbt tests with `store_failures`, a source-freshness check, a volume band, and a failure path that stops publication.
+
+> [!lab] Time and output
+> 60 minutes. Output: passing tests, a demonstrated failure that blocks `publish`, and `docs/data_quality.md` describing the contract.
+
+## Step 1 — Turn on failure storage
+
+```yaml title="dbt_project.yml (additions)"
+tests:
+  iodp:
+    +store_failures: true
+    +severity: error
+```
+
+Or per test, when you only want failures stored for the important ones:
+
+```yaml title="models/marts/_marts.yml"
+      - name: room_key
+        data_tests:
+          - relationships:
+              to: ref('dim_room')
+              field: room_key
+              config:
+                store_failures: true
+                severity: error
+```
+
+Failing rows land in `<target_schema>_dbt_test_failures.<test_name>`. Query them:
+
+```sql title="psql"
+select * from dev_dbt_test_failures.relationships_fct_exams_room_key__room_key__ref_dim_room_ limit 20;
+```
+
+## Step 2 — Add the invariant tests
+
+```sql title="tests/assert_no_negative_durations.sql"
+select accession_id, scan_start, scan_end
+from {{ ref('fct_exams') }}
+where is_completed
+  and duration_minutes < 0
+```
+
+```sql title="tests/assert_completed_has_end_time.sql"
+-- completed exams must have both timestamps, else duration metrics silently shrink
+select accession_id
+from {{ ref('fct_exams') }}
+where is_completed
+  and (scan_end is null or scan_start is null)
+```
+
+If the second test fails today, good — that is the 200 planted records. You now have a real decision: fix them in staging (exclude and count), or relax the test. The professional answer is to make staging's definition explicit:
+
+```sql title="stg_exams.sql (change)"
+    (status = 'completed' and scan_end is not null and scan_start is not null
+     and scan_end > scan_start) as is_valid_completion,
+```
+
+Then test `is_valid_completion` counts, not the raw timestamps, and record how many rows were excluded per run.
+
+## Step 3 — Volume and rate bounds
+
+```sql title="tests/assert_mart_bounds.sql"
+select 'utilisation' as check_name, count(*) as violations
+from {{ ref('mart_room_daily') }}
+where utilisation_pct < 0 or utilisation_pct > 120
+having count(*) > 0
+
+union all
+
+select 'noshow_rate', count(*)
+from {{ ref('mart_noshow_rate') }}
+where noshow_pct < 0 or noshow_pct > 100
+having count(*) > 0
+```
+
+## Step 4 — Freshness and volume in the DAG
+
+```python title="airflow/dags/iodp_daily.py (additions)"
+def freshness_gate(**context) -> None:
+    import psycopg, os
+    with psycopg.connect(
+        host=os.environ.get("PGHOST", "postgres"),
+        dbname=os.environ.get("PGDATABASE", "warehouse"),
+        user=os.environ.get("PGUSER", "iodp"),
+        password=os.environ["PGPASSWORD"],
+    ) as conn:
+        age = conn.execute(
+            "select extract(epoch from (now() - max(_loaded_at)))/3600 from raw.exams"
+        ).fetchone()[0]
+    if age is None or age > 26:
+        raise AirflowException(f"raw.exams stale: {age}h")
+    context["ti"].xcom_push(key="age_hours", value=float(age))
+
+
+def volume_gate(**context) -> None:
+    ...  # as in Module 9, plus a check on the row-count delta
+    prev = context["ti"].xcom_pull(task_ids="volume_gate_previous", key="row_count")
+```
+
+Wire it: `check_sources >> freshness_gate >> load_raw >> dbt_build >> dbt_snapshot >> volume_gate >> publish`.
+
+## Step 5 — Demonstrate fail-closed behaviour
+
+1. Load only half the exams:
+
+```bash title="terminal"
+head -n 1001 data/raw/exams.csv > /tmp/half.csv
+mkdir -p /tmp/raw_half && cp /tmp/half.csv /tmp/raw_half/exams.csv && cp data/raw/scanner_events.jsonl /tmp/raw_half/
+docker compose exec airflow-scheduler airflow tasks test iodp_daily load_raw 2026-12-04
+```
+
+2. Trigger the DAG and observe: `volume_gate` fails, `publish` never runs, the dashboard still shows the previous good state.
+3. Restore the full file and rerun; everything returns to green.
+
+Write down what you observed. That paragraph — "I proved that a half-volume load cannot reach the dashboard" — is worth more than any badge.
+
+## Step 6 — Document the contract
+
+```markdown title="docs/data_quality.md"
+# Quality contract — IODP
+
+## Freshness
+- raw.exams: warn > 26h, error > 50h
+- marts: rebuilt daily by 05:30; dashboard must show data < 6h old at 07:00
+
+## Tests
+| Check | Layer | Severity | Action when failing |
+| --- | --- | --- | --- |
+| unique accession_id | staging + fct | error | find duplicate source rows, check loader retry log |
+| accepted status values | staging | error | add new code to the mapping, rerun |
+| duration >= 0 | fct | error | inspect `_row_number` of the source file |
+| relationships room_key | fct | warn | room dimension missing a code; check rooms export |
+| utilisation 0–120 | mart_room_daily | error | check available_minutes and duplicate exams |
+| volume band ±30% DoD | mart | error | check export completeness before rerunning |
+```
+
+## Prove it
+
+- [ ] `dbt build` passes with `store_failures` enabled
+- [ ] You have queried a `_dbt_test_failures` table and read the failing rows
+- [ ] A half-volume load fails the DAG before `publish`
+- [ ] Freshness gate fails when you make `_loaded_at` old (update a row, watch it fail)
+- [ ] `docs/data_quality.md` lists every check with an action
+
+> [!tip] The interview version
+> "How do you ensure data quality?" → "I test grain and domains at staging, invariants at marts, gate on volume and freshness in the orchestrator, store failing rows for diagnosis, and publish only when everything passes." That is a complete answer in two sentences.

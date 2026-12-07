@@ -1,0 +1,695 @@
+=== m09l1 | Orchestration and Airflow's model | 22
+
+## Why cron is not enough
+
+You *could* put three lines in crontab:
+
+```
+0 5 * * * cd /srv/iodp && python load.py && dbt build && curl -X POST $SLACK
+```
+
+Then you need: retries when the source is late, a record of which runs succeeded, a way to backfill November after a bug fix, visibility for a colleague, and a way to prevent yesterday's run from overlapping today's. That is orchestration, and it is a real category of software.
+
+## The pieces
+
+| Component | Job |
+| --- | --- |
+| **Scheduler** | Parses DAG files, evaluates schedules and dependencies, queues task instances |
+| **Executor** | Decides where tasks run (LocalExecutor: subprocesses on the scheduler host; Celery/Kubernetes: workers) |
+| **Workers** | Actually run task code |
+| **Metadata database** | Stores DAGs, runs, task states, XComs, connections, variables |
+| **Webserver** | UI and REST API — reads the metadata DB, does not run your code |
+
+The metadata database is the source of truth. "Did the 05:00 run succeed?" is a query, not a memory. That single design decision is most of Airflow's value.
+
+## The vocabulary
+
+- **DAG**: a graph of tasks with dependencies and no cycles. Defined in Python.
+- **DAG run**: one execution of the DAG for one *data interval*.
+- **Task instance**: one task in one run, with a state: `queued → running → success/failed/up_for_retry/skipped`.
+- **Logical date / data interval**: the period a run is responsible for. A run at 05:00 on 5 December usually handles 4 December's data.
+- **Backfill**: creating runs for past intervals.
+
+That last point is the conceptual hurdle for everyone. Airflow schedules *intervals*, not clock times. The run that starts at 05:00 on the 5th has a data interval of the 4th, and `{{ ds }}` is `2026-12-04`. Once that clicks, catchup and backfills stop being mysterious.
+
+## What Airflow is not
+
+- **Not a data processing engine.** It does not read your CSV; it starts a process that does.
+- **Not a streaming system.** It schedules bounded runs.
+- **Not a place to store data.** XComs are for small values, not payloads.
+- **Not a scheduler for sub-minute work.** The scheduler loop is seconds-to-minutes, not milliseconds.
+
+The healthy mental model: **Airflow is the conductor; your code is the orchestra.** If your DAG contains 200 lines of transformation logic, that logic belongs in dbt or a tested Python module, and the DAG should call it.
+
+## Why the DAG being code matters
+
+```python
+with DAG("iodp_daily", schedule="0 5 * * *", start_date=datetime(2026, 1, 1)):
+    wait_for_source >> load_raw >> transform >> publish
+```
+
+Dependencies are explicit, reviewable and versioned. Adding a step is a pull request, not an edit to a crontab on a server nobody can access.
+
+## Airflow versus the alternatives
+
+| Tool | Model | Best fit |
+| --- | --- | --- |
+| Airflow | Scheduled DAGs, Python-defined | Batch pipelines, wide ecosystem |
+| Dagster | Asset-centric, typed | Data-aware orchestration, local dev |
+| Prefect | Flows, Pythonic | Smaller teams, dynamic flows |
+| dbt Cloud scheduler | Model-level | dbt-only stacks |
+| Cron + scripts | Whatever you write | One job, no dependencies |
+
+For learning and for most job postings, Airflow is the right first orchestrator: the concepts (DAGs, retries, backfills, sensors, operators) transfer to all the others. Mentioning the trade-off in an interview — "asset-centric tools make lineage first-class; Airflow's ecosystem won on integrations" — signals that you think rather than recite.
+
+## Version note
+
+This course pins **Airflow 2.10.x**, which is stable, well documented, and what most healthcare employers still run. Airflow 3 restructures some imports (`airflow.sdk`) and the backfill CLI, but keeps every concept in this module. Learn the concepts here; read the migration guide when your employer upgrades.
+
+## Key takeaways
+
+- Orchestration = scheduling + dependencies + retries + history + backfills.
+- Scheduler queues, executor places, workers run, metadata DB remembers.
+- Runs have data intervals; `ds` is the interval start, not "now".
+- Keep transformation logic out of the DAG and in tested code.
+- Airflow is a strong first orchestrator because its concepts transfer.
+
+=== m09l2 | Your first DAG | 26
+
+## A local Airflow in one file
+
+Add Airflow to your compose stack. This is a slim, single-machine setup: Postgres for Airflow's metadata, one scheduler, one webserver, LocalExecutor.
+
+```yaml title="docker-compose.yml"
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.10.5-python3.12
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+    _PIP_ADDITIONAL_REQUIREMENTS: 'dbt-core==1.9.1 dbt-postgres==1.9.1'
+    PGHOST: postgres
+    PGPORT: '5432'
+    PGDATABASE: warehouse
+    PGUSER: iodp
+    PGPASSWORD: iodp
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./dbt:/opt/airflow/dbt
+    - ./ingestion:/opt/airflow/ingestion
+    - ./data:/opt/airflow/data
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    airflow-db:
+      condition: service_healthy
+
+services:
+  airflow-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 5s
+      retries: 10
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create --username admin --password admin \
+          --firstname Admin --lastname User --role Admin --email admin@example.com
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      retries: 5
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: iodp
+      POSTGRES_PASSWORD: iodp
+      POSTGRES_DB: warehouse
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
+```
+
+```bash title="terminal"
+docker compose up -d airflow-init
+docker compose up -d airflow-webserver airflow-scheduler
+docker compose ps
+# open http://localhost:8080  (admin / admin)
+```
+
+The `_PIP_ADDITIONAL_REQUIREMENTS` line installs dbt inside the Airflow image at startup — convenient for learning, slow on every restart. In production you build your own image with the dependencies baked in; there is a Dockerfile exercise in Module 12.
+
+## The first DAG
+
+```python title="airflow/dags/hello_pipeline.py"
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from airflow import DAG
+from airflow.operators.bash import BashOperator
+from airflow.operators.python import PythonOperator
+
+
+def report_progress(**context) -> None:
+    ds = context["ds"]
+    print(f"reporting for data interval starting {ds}")
+
+
+with DAG(
+    dag_id="hello_pipeline",
+    description="Smoke test: two dependent tasks",
+    start_date=datetime(2026, 1, 1),
+    schedule="0 5 * * *",
+    catchup=False,
+    max_active_runs=1,
+    default_args={
+        "owner": "you",
+        "retries": 2,
+        "retry_delay": timedelta(minutes=5),
+        "depends_on_past": False,
+    },
+    tags=["practice"],
+) as dag:
+    say_hello = BashOperator(
+        task_id="say_hello",
+        bash_command='echo "data interval: {{ ds }}"',
+    )
+
+    log_it = PythonOperator(
+        task_id="log_it",
+        python_callable=report_progress,
+    )
+
+    say_hello >> log_it
+```
+
+Unpause it in the UI and trigger a run. Then inspect: the graph view (two boxes with an arrow), the run's task states, and the logs for `say_hello` showing the templated date.
+
+> [!note] What just happened
+> The scheduler parsed your Python file, built a DAG object, stored it in the metadata DB, and created a run for the current interval. Your code did not run until a worker executed it. That separation is why Airflow survives code changes and restarts.
+
+## Templates
+
+Anything in `{{ }}` inside a templated field (`bash_command`, `sql`, `op_kwargs`) is rendered by Jinja at run time:
+
+```python title="templating.py"
+BashOperator(
+    task_id="echo_dates",
+    bash_command=(
+        'echo "interval start {{ data_interval_start }} end {{ data_interval_end }}"; '
+        'echo "logical date {{ logical_date }}"; '
+        'echo "run id {{ run_id }}"'
+    ),
+)
+```
+
+Use `data_interval_start`/`data_interval_end` rather than `now()` inside tasks. `now()` makes a run non-reproducible: rerunning yesterday's interval would process today's window. This is the DAG-level version of the idempotency lesson.
+
+## Dependencies
+
+```python title="dependencies.py"
+a >> b >> c            # a then b then c
+a >> [b, c] >> d       # b and c in parallel, then d
+```
+
+Start with linear chains. Parallelism comes free from the graph; add it when tasks are genuinely independent (for example, building two unrelated marts), not to make the picture look impressive.
+
+## Keep the DAG thin
+
+```python title="good_dag.py"
+load = BashOperator(
+    task_id="load_raw",
+    bash_command="cd /opt/airflow/ingestion && PYTHONPATH=src python -m iodp_ingest.load --raw-dir /opt/airflow/data/raw",
+)
+build = BashOperator(
+    task_id="dbt_build",
+    bash_command="cd /opt/airflow/dbt && dbt build --profiles-dir . --target dev",
+)
+```
+
+The DAG declares *what* and *in what order*; the scripts and models own *how*. That split is what makes each piece testable outside Airflow, and what lets you run `dbt build` by hand at 6 a.m.
+
+## Key takeaways
+
+- Compose stacks Airflow with its own metadata database; the webserver only reads that database.
+- A DAG is Python; dependencies are `>>`; the scheduler turns it into runs.
+- Prefer `data_interval_*` over `now()` so reruns are reproducible.
+- Keep DAG files thin — call scripts and dbt, do not implement logic inside them.
+
+=== m09l3 | Schedules, catchup, backfills | 24
+
+## Schedules
+
+```python title="schedules.py"
+schedule="0 5 * * *"                 # daily at 05:00
+schedule="*/15 * * * *"              # every 15 minutes
+schedule=timedelta(hours=6)          # every 6 hours from start_date
+schedule="@daily"                    # cron preset
+schedule=None                        # manual / triggered only
+```
+
+The cron string is evaluated in the **Airflow timezone** (`AIRFLOW__CORE__DEFAULT_TIMEZONE`), which defaults to UTC. A "05:00" schedule therefore runs at 00:00 in New York. For an operations dashboard reviewed at 07:00 local, set the timezone explicitly:
+
+```yaml title="docker-compose.yml (environment)"
+AIRFLOW__CORE__DEFAULT_TIMEZONE: America/New_York
+```
+
+Mixing timezones between the schedule, the data and the dashboard is a classic source of "the report is a day behind" tickets.
+
+## The data interval
+
+For `schedule="0 5 * * *"` with a run starting on 5 December at 05:00:
+
+| Property | Value |
+| --- | --- |
+| `data_interval_start` | 2026-12-04T05:00 (previous day's run time) |
+| `data_interval_end` | 2026-12-05T05:00 |
+| `ds` | 2026-12-04 |
+| `logical_date` | 2026-12-04T05:00 |
+
+The run is responsible for the interval [start, end). That is why `{{ ds }}` in a nightly job is yesterday — and why writing `where date = current_date` in a DAG task is wrong: it processes a day that is still in progress.
+
+## catchup
+
+```python title="catchup.py"
+with DAG(..., start_date=datetime(2026, 1, 1), schedule="0 5 * * *", catchup=False):
+```
+
+- `catchup=True`: on unpause, create and run **every** interval from `start_date` to now. Correct for historical backfill, expensive if you forgot and the start date is two years ago.
+- `catchup=False`: only schedule intervals going forward. The sane default for a pipeline that can rebuild specific intervals on demand.
+
+Either way, the safety net is that tasks must be idempotent. A catchup that reruns 300 intervals against an append-only loader will 300× your data.
+
+## Backfills
+
+```bash title="terminal"
+# Airflow 2.x
+docker compose exec airflow-scheduler airflow dags backfill iodp_daily \
+  --start-date 2026-11-01 --end-date 2026-11-07 --reset-dagruns
+```
+
+Notes that save pain:
+
+- Backfills respect `max_active_runs`; setting it to 1 keeps them serial and predictable.
+- `--reset-dagruns` re-runs intervals that already succeeded. Without it, existing runs are skipped.
+- Backfill before you announce a fix. A "fixed" number that only applies to today is not fixed.
+- Watch the source: the API may not return data for old windows, in which case you can only rebuild what you landed raw.
+
+In Airflow 3 the CLI becomes `airflow backfill create --dag-id ... --from-date ... --to-date ...`, with the same semantics.
+
+## Re-running one task
+
+Sometimes you need to rerun one failed task, not the whole DAG:
+
+```bash title="terminal"
+docker compose exec airflow-scheduler airflow tasks test iodp_daily dbt_build 2026-12-04
+```
+
+`tasks test` runs a single task locally with a given logical date, without touching the scheduler's state. It is the fastest way to debug a DAG task before triggering a real run.
+
+## Idempotent tasks or bust
+
+```python title="non_idempotent.py"
+BashOperator(task_id="append_today",
+             bash_command="python -m iodp_ingest.load --date {{ ds }}")   # appends
+```
+
+If `load` appends, a retry doubles the day. If `load` deletes and reinserts that day's partition in one transaction, a retry is harmless. The orchestrator will retry — that is its job — so your task must tolerate it.
+
+## Sensors
+
+A sensor waits for a condition before letting downstream tasks run:
+
+```python title="sensor.py"
+from airflow.sensors.filesystem import FileSensor
+
+wait_for_file = FileSensor(
+    task_id="wait_for_export",
+    filepath="/opt/airflow/data/raw/exams.csv",
+    poke_interval=300,
+    timeout=60 * 60 * 3,
+    mode="reschedule",     # free the worker slot between pokes
+)
+```
+
+`mode="reschedule"` matters: in `poke` mode the sensor holds a worker slot for hours. Always set a `timeout`, or a missing file becomes an infinite wait that consumes your whole executor.
+
+For this pipeline, a cheaper pattern is a Python task that checks for the file and fails fast. That produces a clear failure at 05:00 instead of a three-hour wait, and it is easier to reason about.
+
+## Key takeaways
+
+- Schedules are intervals, not clock times; `ds` is the interval start.
+- Set the Airflow timezone deliberately — UTC defaults surprise local dashboards.
+- `catchup=False` by default; backfill explicitly and idempotently.
+- `airflow tasks test` debugs one task without a full run.
+- Sensors need `timeout` and preferably `mode="reschedule"`.
+
+=== m09l4 | Retries, alerts, XComs, boundaries | 22
+
+## Retries that help rather than hide
+
+```python title="retries.py"
+default_args = {
+    "retries": 2,
+    "retry_delay": timedelta(minutes=5),
+    "retry_exponential_backoff": True,
+    "max_retry_delay": timedelta(minutes=30),
+    "execution_timeout": timedelta(minutes=45),
+}
+```
+
+Retries are for transient failures: a network blip, a database restart, a momentarily locked table. They are not for:
+- **Bad data** (a missing column). Retrying produces the same failure three times and delays the alert.
+- **Permanent auth failures.** A 401 will not fix itself.
+- **Code bugs.** Fail fast; the traceback is the value.
+
+The test: *if I ran this again in five minutes, could it plausibly succeed?* If no, fail immediately with a clear message.
+
+`execution_timeout` is the other half. Without it, a hung task holds a worker slot indefinitely and, on a one-slot executor, stops the entire pipeline.
+
+## Alerting
+
+```python title="callbacks.py"
+import logging
+
+log = logging.getLogger(__name__)
+
+
+def on_failure(context) -> None:
+    ti = context["task_instance"]
+    log.error(
+        "TASK FAILED dag=%s task=%s run=%s try=%s log=%s",
+        ti.dag_id, ti.task_id, context["run_id"], ti.try_number, ti.log_url,
+    )
+    # Production: post to Slack/Teams/PagerDuty here, with the log URL.
+    # Keep the payload to one line plus a link; nobody reads a wall of text at 3 a.m.
+
+
+with DAG(..., default_args={"on_failure_callback": on_failure}):
+    ...
+```
+
+A good alert answers: what failed, when, which interval, and where the log is. A bad alert says "Task failed" and nothing else.
+
+Airflow also has `sla` (a task exceeding its expected duration). It is deprecated in newer versions in favour of deadline alerts, so treat it as a nice-to-have and rely on freshness checks in your data for the real guarantee.
+
+## XComs: references, not payloads
+
+```python title="xcom.py"
+def row_count(**context) -> int:
+    import psycopg, os
+    with psycopg.connect(...) as conn:
+        n = conn.execute("select count(*) from marts.fct_exams").fetchone()[0]
+    return n            # automatically pushed as an XCom
+
+
+def publish(**context) -> None:
+    n = context["ti"].xcom_pull(task_ids="row_count")
+    if n < 1000:
+        raise ValueError(f"suspiciously low row count: {n}")
+    print(f"publishing {n:,} rows")
+
+
+count = PythonOperator(task_id="row_count", python_callable=row_count)
+check = PythonOperator(task_id="check_volume", python_callable=publish)
+count >> check
+```
+
+Rules: XComs are stored in the metadata database, so a 50 MB DataFrame will bloat it and slow the scheduler. Pass a path, a key, a count — never the data.
+
+That volume check is a **pipeline-level quality gate**: the DAG fails rather than publishing an empty mart. Module 10 builds these properly.
+
+## Task boundaries
+
+A task should be the smallest unit you would want to retry independently.
+
+| Too coarse | Too fine |
+| --- | --- |
+| One task runs ingestion + dbt + publish | One task per SQL statement |
+| A failure restarts everything | Hundreds of tasks, unreadable graph, scheduler overhead |
+
+Heuristics: one task per *stage* (extract, load, transform, test, publish), or one per source if sources fail independently. If two steps always fail together, they are one task.
+
+## Pools and concurrency
+
+```python title="concurrency.py"
+BashOperator(task_id="heavy_transform", bash_command="...", pool="warehouse", pool_slots=2)
+```
+
+A pool caps how many tasks use a resource at once — useful when a source API allows 5 concurrent calls or the warehouse has 4 slots. Combined with `max_active_runs=1`, this is how you stop a backfill from overwhelming production.
+
+Also relevant: `max_active_tasks` per DAG and `concurrency` per DAG run. Defaults are permissive; a backfill of 90 intervals will happily start dozens of tasks.
+
+## Trigger rules
+
+```python title="trigger_rules.py"
+from airflow.utils.trigger_rule import TriggerRule
+
+cleanup = BashOperator(
+    task_id="cleanup_temp",
+    bash_command="rm -f /tmp/iodp-*.tmp",
+    trigger_rule=TriggerRule.ALL_DONE,      # runs even if upstream failed
+)
+```
+
+`ALL_DONE` for cleanup and notifications, `ONE_FAILED` for an alert path, `ALL_SUCCESS` (default) for normal work. Using `ALL_DONE` for a publish step is a subtle disaster: it publishes after a failure.
+
+## What good looks like
+
+```
+check_sources → load_raw → dbt_build → dbt_snapshot → volume_gate → publish
+                              │
+                              └── on failure: alert with log URL, no publish
+```
+
+Every arrow is a dependency you can explain. Every task is independently rerunnable. The pipeline fails closed, and the run history tells you what happened without reading a single log file.
+
+## Key takeaways
+
+- Retry transient failures only; set `execution_timeout` so hangs cannot wedge the queue.
+- Alerts must include dag, task, interval and log URL.
+- XComs carry small references, never data.
+- One task per stage you would retry independently; pools cap expensive resources.
+- `trigger_rule` decides what runs after a failure — never let a publish run on `ALL_DONE`.
+
+=== m09l5 | Lab: the daily pipeline DAG | 50
+
+## Goal
+
+Build `iodp_daily`: check sources → load raw → `dbt build` → snapshot → volume gate → publish, with retries, a failure callback, and a successful run visible in the UI.
+
+> [!lab] Time and output
+> 60–90 minutes. Output: `airflow/dags/iodp_daily.py`, a green run in the Airflow UI, and a screenshot or log excerpt in your README.
+
+## Step 1 — Bring the stack up
+
+Use the compose file from Module 9.2, with your existing Postgres service. Then:
+
+```bash title="terminal"
+docker compose up -d airflow-init
+docker compose up -d airflow-webserver airflow-scheduler
+docker compose logs -f airflow-scheduler
+```
+
+Wait for `Scheduler started`. Open `http://localhost:8080`, log in as `admin`/`admin`.
+
+> [!warn] If the webserver restarts in a loop
+> Check `docker compose logs airflow-webserver`. The usual causes are: the metadata DB is not ready (start `airflow-db` first), or `_PIP_ADDITIONAL_REQUIREMENTS` failed to install (network/proxy). Once installed, comment that line out and rebuild your image later.
+
+## Step 2 — The DAG
+
+```python title="airflow/dags/iodp_daily.py"
+from __future__ import annotations
+
+import logging
+import os
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from airflow import DAG
+from airflow.exceptions import AirflowException
+from airflow.operators.bash import BashOperator
+from airflow.operators.python import PythonOperator
+
+log = logging.getLogger(__name__)
+
+RAW_DIR = Path("/opt/airflow/data/raw")
+DBT_DIR = "/opt/airflow/dbt"
+INGEST_DIR = "/opt/airflow/ingestion"
+REQUIRED = ["exams.csv", "scanner_events.jsonl"]
+
+
+def on_failure(context) -> None:
+    ti = context["task_instance"]
+    log.error("TASK FAILED dag=%s task=%s interval=%s try=%s log=%s",
+              ti.dag_id, ti.task_id, context.get("ds"), ti.try_number, ti.log_url)
+
+
+def check_sources(**context) -> None:
+    missing = [f for f in REQUIRED if not (RAW_DIR / f).exists()]
+    if missing:
+        raise AirflowException(f"missing source files: {missing}")
+    log.info("all sources present: %s", REQUIRED)
+
+
+def volume_gate(**context) -> None:
+    import psycopg
+
+    conn = psycopg.connect(
+        host=os.environ.get("PGHOST", "postgres"),
+        port=os.environ.get("PGPORT", "5432"),
+        dbname=os.environ.get("PGDATABASE", "warehouse"),
+        user=os.environ.get("PGUSER", "iodp"),
+        password=os.environ["PGPASSWORD"],
+    )
+    with conn:
+        row = conn.execute(
+            "select count(*), count(*) filter (where is_completed) from marts.fct_exams"
+        ).fetchone()
+    total, completed = row
+    log.info("fct_exams rows=%s completed=%s", total, completed)
+    if total < 1000 or completed < 500:
+        raise AirflowException(f"volume gate failed: rows={total} completed={completed}")
+    context["ti"].xcom_push(key="row_count", value=total)
+
+
+default_args = {
+    "owner": "you",
+    "retries": 2,
+    "retry_delay": timedelta(minutes=5),
+    "retry_exponential_backoff": True,
+    "execution_timeout": timedelta(minutes=45),
+    "on_failure_callback": on_failure,
+}
+
+with DAG(
+    dag_id="iodp_daily",
+    description="IODP: ingest raw exports, build dbt marts, gate on volume, publish",
+    start_date=datetime(2026, 1, 1),
+    schedule="0 5 * * *",
+    catchup=False,
+    max_active_runs=1,
+    default_args=default_args,
+    tags=["iodp", "daily"],
+) as dag:
+
+    check = PythonOperator(task_id="check_sources", python_callable=check_sources)
+
+    load_raw = BashOperator(
+        task_id="load_raw",
+        bash_command=(
+            f"cd {INGEST_DIR} && PYTHONPATH=src python -m iodp_ingest.load --raw-dir {RAW_DIR}"
+        ),
+    )
+
+    dbt_build = BashOperator(
+        task_id="dbt_build",
+        bash_command=f"cd {DBT_DIR} && dbt build --profiles-dir . --target dev",
+        append_env=True,
+    )
+
+    dbt_snapshot = BashOperator(
+        task_id="dbt_snapshot",
+        bash_command=f"cd {DBT_DIR} && dbt snapshot --profiles-dir . --target dev",
+        append_env=True,
+    )
+
+    gate = PythonOperator(task_id="volume_gate", python_callable=volume_gate)
+
+    publish = BashOperator(
+        task_id="publish",
+        bash_command=(
+            'echo "published marts for {{ ds }} ({{ ti.xcom_pull(task_ids=\'volume_gate\', key=\'row_count\') }} rows)"'
+        ),
+    )
+
+    check >> load_raw >> dbt_build >> dbt_snapshot >> gate >> publish
+```
+
+`append_env=True` passes the container's environment (including `PGPASSWORD`) into the bash subprocess, which is how dbt picks up credentials without hard-coding them.
+
+## Step 3 — Run it
+
+```bash title="terminal"
+docker compose exec airflow-scheduler airflow dags list | grep iodp
+docker compose exec airflow-scheduler airflow dags unpause iodp_daily
+docker compose exec airflow-scheduler airflow dags trigger iodp_daily
+```
+
+In the UI, open the run and watch states change. Click `dbt_build` → Logs and confirm you can see the dbt model list.
+
+If a task fails, `airflow tasks test` is your fastest loop:
+
+```bash title="terminal"
+docker compose exec airflow-scheduler airflow tasks test iodp_daily load_raw 2026-12-04
+```
+
+## Step 4 — Prove the failure path
+
+Deliberately break something and watch the pipeline behave:
+
+```bash title="terminal"
+mv data/raw/exams.csv data/raw/exams.csv.bak
+docker compose exec airflow-scheduler airflow dags trigger iodp_daily
+mv data/raw/exams.csv.bak data/raw/exams.csv
+```
+
+Expected: `check_sources` fails immediately, downstream tasks are `upstream_failed`, no retries are wasted on a permanent condition (because the task raises `AirflowException`, and your retries retry it twice — notice that, and decide whether you want `retries=0` on that specific task).
+
+## Step 5 — Document
+
+Add to `docs/runbook.md`:
+
+```markdown
+## iodp_daily
+
+| Task | What it does | If it fails |
+| --- | --- | --- |
+| check_sources | verifies raw exports exist | ask the RIS team; do not retry blindly |
+| load_raw | idempotent COPY into raw.* | safe to retry; check DB connectivity |
+| dbt_build | builds models + tests | read the failing test, query `<schema>_dbt_test_failures` |
+| dbt_snapshot | captures room history | safe to retry; verify one `is_current` per room |
+| volume_gate | blocks empty/low-volume loads | check upstream export and staging row counts |
+| publish | marks the interval done | no side effects; rerun freely |
+
+Backfill: `airflow dags backfill iodp_daily --start-date YYYY-MM-DD --end-date YYYY-MM-DD`
+```
+
+## Prove it
+
+- [ ] `airflow dags list` shows `iodp_daily` with no import errors
+- [ ] A triggered run reaches `success` end to end
+- [ ] The graph view shows six tasks in the documented order
+- [ ] Removing a source file makes `check_sources` fail and downstream tasks become `upstream_failed`
+- [ ] `volume_gate` fails when you raise its threshold above the real row count
+- [ ] `docs/runbook.md` documents every task and what to do when it fails
+
+> [!tip] This is the "orchestrated" milestone
+> Once the DAG runs green, your project is no longer a set of scripts. It has a schedule, a history, retries and a failure path — which is precisely what "orchestrated pipeline" means on a job description.

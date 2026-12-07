@@ -1,0 +1,750 @@
+=== m06l1 | Batch, micro-batch, streaming | 22
+
+## The three shapes
+
+| Shape | Latency | Complexity | Typical use |
+| --- | --- | --- | --- |
+| Batch | minutes to hours | Low | Nightly exports, billing, reporting |
+| Micro-batch | seconds to minutes | Medium | Near-real-time dashboards, incremental syncs |
+| Streaming | sub-second | High | Alerts, fraud, live telemetry |
+
+Almost everything you will build in healthcare analytics is batch, and that is not a limitation — it is the correct engineering choice. A department that reviews yesterday's throughput at 7 a.m. does not need sub-second latency; it needs correctness, reproducibility and a runbook.
+
+## What actually changes between shapes
+
+The *transform* is usually the same SQL. What changes is:
+
+- **Triggering:** schedule vs continuous consumption.
+- **State:** how you know what you have already processed (watermark vs offsets).
+- **Failure semantics:** batch reruns a window; streaming must handle at-least-once delivery and deduplicate.
+- **Cost:** streaming infrastructure bills by uptime; batch bills by run.
+
+Most "we need streaming" requests dissolve when you ask "what decision changes if this number is 30 seconds old instead of 30 minutes old?" Ask that question in interviews and you will sound like someone who has shipped systems.
+
+## Common ingestion patterns
+
+**1. File drop (what you will build).** A source system exports CSV/JSONL to a folder or object store on a schedule. Your loader picks it up, lands it raw, loads the warehouse.
+
+**2. API pull.** You call a REST endpoint, paginate, and land JSON. Handles source systems you cannot reach directly.
+
+**3. Database extract / CDC.** Either a nightly `SELECT` on `updated_at` (simple, expensive on the source) or change data capture from the transaction log (near-real-time, operationally heavier).
+
+**4. Event stream.** The application publishes to Kafka/Kinesis; you consume. Justified only when the event itself matters immediately.
+
+**5. Webhook / push.** The source calls you. Fragile without a queue in front, because you have no control over retry behaviour.
+
+## Designing the schedule around the business
+
+For IODP: exams finish by ~19:00, radiologists read into the evening, the manager reviews at 07:00. So a 05:00 daily run with a 06:00 freshness SLA is right. Running every 15 minutes would cost more, produce more load on the source, and change nothing about the decision.
+
+A useful pattern is **two-tier scheduling**: a frequent, cheap ingestion (hourly, small) and a daily, expensive modelling run (marts, tests, publish). This is exactly how most production warehouses are organised.
+
+## Late and incomplete data
+
+Batch pipelines must tolerate a source that is not finished when you run:
+
+- **Late files.** The 05:00 run finds no file. Fail, alert, retry, or proceed with yesterday's data? Decide explicitly. For IODP: fail the run and alert, because silently reusing old data hides the problem.
+- **Partial files.** A file is being written while you read it. Detect completion (matching row counts, a `.done` marker, or a checksum that appears twice for a stable size) before loading.
+- **Late-arriving records.** Yesterday's export contains an exam from three days ago. Your incremental model needs a lookback window (Module 8).
+
+## Idempotency is the real requirement
+
+Whatever the shape, the property that keeps you sane is the same: **rerunning a period must produce the same result**. Batch jobs get retried, backfilled and replayed. A pipeline that appends every run will double your numbers the first time a task is retried.
+
+That is the next lesson, and it is the most important one in this module.
+
+## A decision table for your own projects
+
+| Question | If yes | If no |
+| --- | --- | --- |
+| Does a human act on this within minutes? | Consider micro-batch | Batch |
+| Is the source an event stream you cannot replay? | Stream, with durable landing | Batch pull |
+| Can you re-fetch any historical window on demand? | Batch is easy | Land raw immutably, so you never need to |
+| Is the volume so large that a full refresh is too slow? | Incremental batch | Full refresh |
+| Do consumers need a guaranteed 7 a.m. number? | Batch with SLA and alerting | Opportunistic refresh |
+
+## Key takeaways
+
+- Batch is the default and usually the correct choice; justify streaming with a decision, not a trend.
+- The transform rarely changes across shapes — triggering, state and failure semantics do.
+- Design the schedule around the business decision, not around the tool's minimum interval.
+- Decide explicitly what happens when a source file is late, partial, or contains late records.
+
+=== m06l2 | Idempotency and incremental loads | 28
+
+## The definition, precisely
+
+An operation is idempotent if applying it twice has the same effect as applying it once. For a loader:
+
+```
+load(day) ; load(day)  ==  load(day)
+```
+
+Concretely: same row count, same values, no duplicates, and no dependence on how many times it ran.
+
+## Why pipelines are not idempotent by default
+
+```python title="naive.py"
+# appends every run — retry the task and every row exists twice
+cur.execute("insert into raw.exams select * from staging_rows")
+```
+
+This is the default failure mode. Airflow retries a task because a downstream step failed; the retry re-inserts the batch; now every count is doubled and the dashboard is wrong in a way that looks like a data problem, not an infrastructure one.
+
+## Three reliable patterns
+
+**1. Delete-and-insert the partition, in one transaction.**
+
+```sql title="replace_partition.sql"
+begin;
+delete from raw.exams where _source_file = %(file)s;
+copy raw.exams (accession_id, patient_id, ...) from stdin;
+-- rows streamed in
+commit;
+```
+
+If the transaction rolls back, nothing changed. If it succeeds twice, the second run deletes and reinserts identical rows. Simple, and correct.
+
+**2. Upsert on a natural key.**
+
+```sql title="upsert.sql"
+insert into raw.exams (accession_id, status, scan_end, _loaded_at)
+values (%s, %s, %s, now())
+on conflict (accession_id) do update
+   set status = excluded.status,
+       scan_end = excluded.scan_end,
+       _loaded_at = excluded._loaded_at
+ where raw.exams.scan_end is distinct from excluded.scan_end;
+```
+
+Good for slowly-changing source records, but it silently loses the audit trail of what arrived when. For raw layers, prefer append + dedupe in staging; for dimensional tables, upsert is right.
+
+**3. Immutable append with a deterministic file key.**
+
+Land every batch under a unique path (`raw/exams/dt=2026-12-04/run=abc123.csv`), and refuse to load a checksum you have already loaded. Duplicates cannot occur, and replay is trivial.
+
+## A manifest is how you know
+
+```sql title="raw.load_manifest"
+create table if not exists raw.load_manifest (
+  load_id       bigserial primary key,
+  source_name   text        not null,
+  file_name     text        not null,
+  file_checksum text        not null,
+  row_count     integer     not null,
+  loaded_at     timestamptz not null default now(),
+  status        text        not null default 'success',
+  constraint load_manifest_checksum_key unique (source_name, file_checksum)
+);
+```
+
+Now "have I loaded this?" is a query rather than a guess, and a unique constraint enforces idempotency at the database level. A failed load leaves a row with `status = 'failed'` (and no data, thanks to the transaction), which is exactly the evidence you need later.
+
+## Watermarks for incremental loads
+
+A watermark is the high-water mark of what you have processed: `max(scan_start)`, `max(updated_at)`, or `max(id)`.
+
+```sql title="watermark.py"
+last_seen = cur.execute(
+    "select coalesce(max(scan_start), '1970-01-01') from raw.exams where _source_file like %s",
+    (f"%{source_name}%",),
+).fetchone()[0]
+
+new_rows = [r for r in rows if r["scan_start"] > last_seen]
+```
+
+Two rules make watermarks safe:
+
+1. **Overlap deliberately.** Look back a few days to catch late arrivals, and rely on the unique key to prevent duplicates.
+2. **Never watermark on a column that can be edited backwards.** If a source can retroactively change `scan_start`, the watermark will skip it forever.
+
+For a daily batch of full files, watermarks are unnecessary — replace the partition instead. Watermarks earn their keep when the source is large and provides only changed rows.
+
+## Proving idempotency
+
+Do not claim it; demonstrate it. This is a real test you should add:
+
+```python title="tests/test_idempotency.py"
+def test_loading_twice_is_a_noop(db, raw_file):
+    load_file(raw_file)
+    first = db.count("raw.exams")
+    load_file(raw_file)
+    second = db.count("raw.exams")
+    assert first == second, f"second load added {second - first} rows"
+```
+
+And for the daily pipeline, a shell proof in the README:
+
+```bash title="terminal"
+make pipeline
+psql -c "select count(*), md5(string_agg(accession_id, ',' order by accession_id)) from marts.fct_exams" > before.txt
+make pipeline
+psql -c "select count(*), md5(string_agg(accession_id, ',' order by accession_id)) from marts.fct_exams" > after.txt
+diff before.txt after.txt && echo "IDEMPOTENT"
+```
+
+That checksum comparison is the single best answer to "how do you know your pipeline is correct?" in an interview, because it is evidence rather than assertion.
+
+## Backfills are idempotency's exam
+
+When you fix a staging bug and need to reprocess sixty days:
+
+```bash title="backfill.sh"
+for d in $(seq 0 59); do
+  day=$(date -d "2026-10-01 + $d day" +%Y-%m-%d 2>/dev/null || date -v+${d}d -j -f %Y-%m-%d 2026-10-01 +%Y-%m-%d)
+  python -m iodp_ingest.load --date "$day" || exit 1
+done
+```
+
+If each day's load replaces its own partition, a partial backfill is harmless and resumable. If it appends, a failure halfway through leaves you with duplicates and no idea where you stopped.
+
+## Key takeaways
+
+- Idempotency: same effect when applied twice. Verify it, do not assume it.
+- Delete-and-insert a partition in one transaction, or upsert on a natural key.
+- A load manifest with a unique checksum constraint enforces idempotency in the database.
+- Watermarks need a lookback window and a column that only moves forward.
+- Backfills are resumable only if each unit of work replaces its own partition.
+
+=== m06l3 | Formats and loading into Postgres | 24
+
+## Landing versus loading
+
+Two distinct steps, and separating them is what makes reprocessing possible:
+
+1. **Land** the file unchanged in raw storage, with load metadata (`_source_file`, `_file_checksum`, `_loaded_at`, `_row_number`).
+2. **Load** parsed, typed rows into the warehouse table.
+
+If step 2 has a bug, you fix it and reload from step 1's files. No source access required.
+
+## COPY is the only fast way in
+
+Row-by-row `INSERT` is roughly an order of magnitude slower, and `df.to_sql` is slower still. Postgres `COPY` streams.
+
+```python title="load_copy.py"
+import csv
+from pathlib import Path
+import psycopg
+
+COLUMNS = [
+    "accession_id", "patient_id", "modality", "body_part", "protocol", "room",
+    "technologist_id", "scheduled_start", "scan_start", "scan_end", "status",
+    "contrast", "duration_min",
+]
+
+DDL = """
+create table if not exists raw.exams (
+    accession_id     text,
+    patient_id       text,
+    modality         text,
+    body_part        text,
+    protocol         text,
+    room             text,
+    technologist_id  text,
+    scheduled_start  timestamptz,
+    scan_start       timestamptz,
+    scan_end         timestamptz,
+    status           text,
+    contrast         boolean,
+    duration_min     numeric,
+    _loaded_at       timestamptz not null default now(),
+    _source_file     text not null,
+    _file_checksum   text not null,
+    _row_number      integer not null
+);
+"""
+
+
+def load_file(conn: psycopg.Connection, path: Path, checksum: str) -> int:
+    with conn.transaction():
+        with conn.cursor() as cur:
+            # idempotency: replace this file's partition in the same transaction
+            cur.execute("delete from raw.exams where _file_checksum = %s", (checksum,))
+
+            with path.open(newline="", encoding="utf-8") as fh, \
+                 cur.copy(
+                     "copy raw.exams (accession_id, patient_id, modality, body_part, protocol, "
+                     "room, technologist_id, scheduled_start, scan_start, scan_end, status, "
+                     "contrast, duration_min, _source_file, _file_checksum, _row_number) from stdin"
+                 ) as copy:
+                reader = csv.DictReader(fh)
+                n = 0
+                for i, row in enumerate(reader, start=1):
+                    copy.write_row((
+                        row["accession_id"] or None,
+                        row["patient_id"] or None,
+                        row["modality"] or None,
+                        row["body_part"] or None,
+                        row["protocol"] or None,
+                        row["room"] or None,
+                        row["technologist_id"] or None,
+                        row["scheduled_start"] or None,
+                        row["scan_start"] or None,
+                        row["scan_end"] or None,
+                        row["status"] or None,
+                        (row["contrast"] or "").lower() == "true",
+                        row["duration_min"] or None,
+                        path.name,
+                        checksum,
+                        i,
+                    ))
+                    n += 1
+    return n
+```
+
+Why this shape works:
+
+- The `delete` and the `copy` are in **one transaction**: a crash leaves the previous state intact.
+- Empty strings become `NULL`, because `''::timestamptz` would fail and `''::numeric` would too. Explicit conversion is the loader's job.
+- `_row_number` lets you find the exact source line for a bad record.
+- `_file_checksum` makes the delete idempotent even if the file name is reused.
+
+> [!warn] Do not "clean up" in the loader
+> Tempting: filter negative durations here. Resist. Raw should preserve what arrived, including the garbage, so staging can apply rules you can change and document. Loaders handle *shape*; models handle *meaning*.
+
+## Beyond COPY: staging tables for validation
+
+If a load can fail validation, copy into a `raw.exams_incoming` table first, validate counts, then swap:
+
+```sql title="swap.sql"
+begin;
+create table raw.exams_new (like raw.exams including defaults);
+copy raw.exams_new from stdin;
+-- validate: row counts, null rates, no absurd dates
+drop table if exists raw.exams_old;
+alter table raw.exams rename to raw.exams_old;
+alter table raw.exams_new rename to raw.exams;
+commit;
+```
+
+This is the pattern behind every "zero-downtime" load. At IODP size it is overkill; at 200 million rows you cannot afford to be wrong.
+
+## External tables and other engines
+
+| Engine | Fast load |
+| --- | --- |
+| Postgres | `COPY` |
+| DuckDB | `read_csv_auto`, `read_parquet` directly |
+| Snowflake | `COPY INTO` from staged files |
+| BigQuery | `bq load` / `LOAD DATA` from GCS |
+| Redshift | `COPY` from S3 |
+
+The pattern is identical everywhere: bulk path from storage into the table, not row-by-row inserts from an application.
+
+## Type coercion rules to write down
+
+- Timestamps: assume the source zone and record the assumption. ISO 8601 with an offset is best; naive local time needs a documented `AT TIME ZONE`.
+- Booleans: sources use `Y/N`, `1/0`, `true/false`, `Yes/No`. Normalise explicitly and count unknowns.
+- Empty strings vs NULL: decide once. For strings, `NULL` is usually better because it makes "missing" visible in aggregates.
+- Numbers with units (`"55 min"`, `"1.5T"`): parse at staging, never store strings as measures.
+
+## Key takeaways
+
+- Land files immutably, then load from them — reprocessing depends on it.
+- `COPY` is the only acceptable bulk path into Postgres.
+- Delete and insert inside one transaction for idempotent loads.
+- Loaders preserve shape; models apply meaning and cleaning.
+
+=== m06l4 | APIs, pagination, rate limits | 22
+
+## Ingestion-specific concerns
+
+Module 4 covered the HTTP client. Here is what changes when the client is part of a pipeline:
+
+- **Where does state live?** A checkpoint file, a watermark table, or the orchestrator's run date.
+- **What happens on partial success?** Page 7 of 40 fails — do you keep pages 1–6 or roll back?
+- **How do you re-fetch a window?** The API may not support historical queries at all, which is why landing raw immediately matters.
+- **How do you prove nothing was missed?** Store the cursor/offset range per run.
+
+## A pull that records its own state
+
+```python title="ingest_api.py"
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+import psycopg
+
+log = logging.getLogger(__name__)
+
+
+def pull_all(client, endpoint: str, since: datetime, raw_dir: Path) -> dict:
+    """Pull every page since `since`, land each page, return a summary."""
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = raw_dir / "api" / endpoint.strip("/") / f"run={run_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cursor, pages, total = None, 0, 0
+    while True:
+        body = client.get_json(
+            endpoint,
+            params={"updated_since": since.isoformat(), "cursor": cursor, "limit": 500},
+        )
+        rows = body.get("data", [])
+        page_file = out_dir / f"page={pages:04d}.json"
+        page_file.write_text(json.dumps(rows, indent=None), encoding="utf-8")
+        total += len(rows)
+        pages += 1
+
+        cursor = body.get("next_cursor")
+        if not cursor or not rows:
+            break
+        if pages > 10_000:
+            raise RuntimeError("pagination guard tripped")
+
+    log.info("landed %s rows across %s pages into %s", total, pages, out_dir)
+    return {"run_id": run_id, "rows": total, "pages": pages, "path": str(out_dir)}
+```
+
+Landing each page separately means a failure at page 31 leaves 30 usable files, and the run record tells you where it stopped. Rolling the whole pull into one file means a failure loses everything.
+
+## Checkpoint table
+
+```sql title="raw.api_checkpoints"
+create table if not exists raw.api_checkpoints (
+  endpoint        text primary key,
+  last_success_at timestamptz not null,
+  last_cursor     text,
+  updated_at      timestamptz not null default now()
+);
+```
+
+Advance the checkpoint only after the load succeeds, never after the pull:
+
+```python title="checkpoint.py"
+with conn.transaction():
+    load_rows(conn, rows)
+    cur.execute(
+        """insert into raw.api_checkpoints (endpoint, last_success_at, last_cursor)
+           values (%s, now(), %s)
+           on conflict (endpoint) do update
+             set last_success_at = now(), last_cursor = excluded.last_cursor""",
+        (endpoint, final_cursor),
+    )
+```
+
+If the load fails, the transaction rolls back and the checkpoint still points at the last good run. The next attempt re-pulls the same window — safe, because the load is idempotent.
+
+## Respecting the source
+
+Your pipeline is a guest in someone else's system. Three habits keep you invited:
+
+1. **Backoff, honour `Retry-After`.** If the API says wait 30 seconds, wait 30 seconds.
+2. **Cap concurrency.** Twenty parallel workers will trip a 60-requests/minute limit and get you rate-limited for an hour.
+3. **Ask for the smallest useful window.** Incremental pulls, not full dumps, unless you genuinely need a full refresh.
+
+```python title="headers.py"
+retry_after = r.headers.get("Retry-After")
+wait = int(retry_after) if retry_after and retry_after.isdigit() else min(2 ** attempt, 60)
+```
+
+## When the API has no history
+
+Some source systems only expose "current state". You cannot backfill. In that case:
+
+- Snapshot daily and keep every snapshot. The history exists only because you started recording it.
+- Snapshot into an SCD2 dimension at load time (Module 8 handles this properly with dbt snapshots).
+- Document the start date of your history, and tell consumers that earlier periods do not exist.
+
+That limitation, stated plainly in a README, is far more professional than a chart that quietly shows zeros for six months.
+
+## Key takeaways
+
+- Land each page immediately; keep a run record with cursor and page range.
+- Advance checkpoints after the load commits, never after the pull.
+- Honour `Retry-After`, cap concurrency, pull incremental windows.
+- If the source keeps no history, snapshot daily and document where your history begins.
+
+=== m06l5 | Lab: the idempotent loader | 50
+
+## Goal
+
+Build `iodp-load`: a CLI that lands the raw files, loads them into Postgres in one transaction per file, records a manifest, and can be run any number of times with identical results.
+
+> [!lab] Time and output
+> 60–90 minutes. Output: `ingestion/src/iodp_ingest/load.py` plus tests; `raw.exams`, `raw.scanner_events` populated; a written idempotency proof.
+
+## Step 1 — Schema
+
+```sql title="sql/04_raw_tables.sql"
+create schema if not exists raw;
+
+create table if not exists raw.exams (
+    accession_id     text,
+    patient_id       text,
+    modality         text,
+    body_part        text,
+    protocol         text,
+    room             text,
+    technologist_id  text,
+    scheduled_start  timestamptz,
+    scan_start       timestamptz,
+    scan_end         timestamptz,
+    status           text,
+    contrast         boolean,
+    duration_min     numeric,
+    _loaded_at       timestamptz not null default now(),
+    _source_file     text not null,
+    _file_checksum   text not null,
+    _row_number      integer not null
+);
+
+create index if not exists exams_file_idx on raw.exams (_file_checksum);
+
+create table if not exists raw.scanner_events (
+    event_id         text,
+    event_ts         timestamptz,
+    room             text,
+    event_type       text,
+    sequence_count   integer,
+    helium_level_pct numeric,
+    _loaded_at       timestamptz not null default now(),
+    _source_file     text not null,
+    _file_checksum   text not null,
+    _row_number      integer not null
+);
+
+create table if not exists raw.load_manifest (
+    load_id       bigserial primary key,
+    source_name   text not null,
+    file_name     text not null,
+    file_checksum text not null,
+    row_count     integer not null,
+    loaded_at     timestamptz not null default now(),
+    status        text not null default 'success',
+    constraint load_manifest_checksum_key unique (source_name, file_checksum)
+);
+```
+
+```bash title="terminal"
+make psql < sql/04_raw_tables.sql
+```
+
+## Step 2 — The loader
+
+```python title="ingestion/src/iodp_ingest/load.py"
+"""Idempotent file loader for IODP raw sources."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+
+import psycopg
+
+log = logging.getLogger(__name__)
+
+CSV_SOURCES = {
+    "exams": {
+        "table": "raw.exams",
+        "columns": ["accession_id", "patient_id", "modality", "body_part", "protocol",
+                    "room", "technologist_id", "scheduled_start", "scan_start", "scan_end",
+                    "status", "contrast", "duration_min"],
+        "bools": {"contrast"},
+    },
+}
+
+
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def dsn() -> str:
+    return (
+        f"host={os.environ.get('PGHOST', 'localhost')} "
+        f"port={os.environ.get('PGPORT', '5432')} "
+        f"dbname={os.environ.get('PGDATABASE', 'warehouse')} "
+        f"user={os.environ.get('PGUSER', 'iodp')} "
+        f"password={os.environ['PGPASSWORD']}"
+    )
+
+
+def load_csv(conn: psycopg.Connection, path: Path, spec: dict) -> int:
+    checksum = sha256_of(path)
+    table, columns = spec["table"], spec["columns"]
+    bool_cols = spec.get("bools", set())
+
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.execute(f"delete from {table} where _file_checksum = %s", (checksum,))
+
+            sql = (
+                f"copy {table} ({', '.join(columns)}, _source_file, _file_checksum, _row_number) "
+                "from stdin"
+            )
+            with path.open(newline="", encoding="utf-8") as fh, cur.copy(sql) as copy:
+                reader = csv.DictReader(fh)
+                n = 0
+                for i, row in enumerate(reader, start=1):
+                    values = []
+                    for col in columns:
+                        raw = (row.get(col) or "").strip()
+                        if raw == "":
+                            values.append(None)
+                        elif col in bool_cols:
+                            values.append(raw.lower() in ("true", "t", "1", "yes"))
+                        else:
+                            values.append(raw)
+                    copy.write_row((*values, path.name, checksum, i))
+                    n += 1
+
+            cur.execute(
+                """insert into raw.load_manifest (source_name, file_name, file_checksum, row_count)
+                   values (%s, %s, %s, %s)
+                   on conflict (source_name, file_checksum) do nothing""",
+                (table, path.name, checksum, n),
+            )
+    log.info("loaded %s rows from %s into %s", n, path.name, table)
+    return n
+
+
+def load_jsonl(conn: psycopg.Connection, path: Path) -> int:
+    checksum = sha256_of(path)
+    rows = []
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.execute("delete from raw.scanner_events where _file_checksum = %s", (checksum,))
+            with cur.copy(
+                "copy raw.scanner_events (event_id, event_ts, room, event_type, "
+                "sequence_count, helium_level_pct, _source_file, _file_checksum, _row_number) from stdin"
+            ) as copy:
+                for i, r in enumerate(rows, start=1):
+                    copy.write_row((
+                        r.get("event_id"), r.get("event_ts"), r.get("room"),
+                        r.get("event_type"), r.get("sequence_count"),
+                        r.get("helium_level_pct"), path.name, checksum, i,
+                    ))
+            cur.execute(
+                """insert into raw.load_manifest (source_name, file_name, file_checksum, row_count)
+                   values ('raw.scanner_events', %s, %s, %s)
+                   on conflict (source_name, file_checksum) do nothing""",
+                (path.name, checksum, len(rows)),
+            )
+    log.info("loaded %s events from %s", len(rows), path.name)
+    return len(rows)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s :: %(message)s")
+    parser = argparse.ArgumentParser(description="Load raw IODP files into Postgres")
+    parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    args = parser.parse_args(argv)
+
+    try:
+        with psycopg.connect(dsn()) as conn:
+            total = 0
+            for name, spec in CSV_SOURCES.items():
+                path = args.raw_dir / f"{name}.csv"
+                if not path.exists():
+                    log.warning("skipping missing %s", path)
+                    continue
+                total += load_csv(conn, path, spec)
+            events = args.raw_dir / "scanner_events.jsonl"
+            if events.exists():
+                total += load_jsonl(conn, events)
+        print(f"loaded {total:,} rows")
+        return 0
+    except Exception:
+        log.exception("load failed")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+## Step 3 — Run it twice
+
+```bash title="terminal"
+export PGPASSWORD=iodp
+cd ~/projects/iodp/ingestion
+uv run iodp-load --raw-dir ../data/raw
+uv run iodp-load --raw-dir ../data/raw
+```
+
+```sql title="psql"
+select count(*) from raw.exams;
+select source_name, row_count, loaded_at from raw.load_manifest order by loaded_at;
+```
+
+Row counts must be identical after the second run. If they doubled, your `delete` is outside the transaction or keyed on the wrong column.
+
+## Step 4 — Prove it with a checksum
+
+```bash title="terminal"
+psql -h localhost -U iodp -d warehouse -Atc \
+  "select count(*) || ':' || md5(string_agg(accession_id || coalesce(status,''), ',' order by _row_number)) from raw.exams" \
+  > /tmp/before.txt
+uv run iodp-load --raw-dir ../data/raw
+psql -h localhost -U iodp -d warehouse -Atc \
+  "select count(*) || ':' || md5(string_agg(accession_id || coalesce(status,''), ',' order by _row_number)) from raw.exams" \
+  > /tmp/after.txt
+diff /tmp/before.txt /tmp/after.txt && echo "IDEMPOTENT ✓"
+```
+
+## Step 5 — Tests
+
+```python title="ingestion/tests/test_load.py"
+from pathlib import Path
+import psycopg
+import pytest
+from iodp_ingest.load import load_csv, sha256_of, CSV_SOURCES
+
+
+@pytest.fixture
+def csv_file(tmp_path: Path) -> Path:
+    p = tmp_path / "exams.csv"
+    p.write_text(
+        "accession_id,patient_id,modality,body_part,protocol,room,technologist_id,"
+        "scheduled_start,scan_start,scan_end,status,contrast,duration_min\n"
+        "ACC1,PT1,MRI,BRAIN,MRI BRAIN WO,MRI-1,TECH01,2026-01-02T08:00:00,"
+        "2026-01-02T08:05:00,2026-01-02T08:40:00,completed,true,35.0\n",
+        encoding="utf-8",
+    )
+    return p
+
+
+def test_checksum_is_stable(csv_file: Path):
+    assert sha256_of(csv_file) == sha256_of(csv_file)
+
+
+def test_load_is_idempotent(csv_file: Path, db_conn: psycopg.Connection):
+    load_csv(db_conn, csv_file, CSV_SOURCES["exams"])
+    first = db_conn.execute("select count(*) from raw.exams").fetchone()[0]
+    load_csv(db_conn, csv_file, CSV_SOURCES["exams"])
+    second = db_conn.execute("select count(*) from raw.exams").fetchone()[0]
+    assert first == second
+```
+
+(The `db_conn` fixture needs a test database; a `conftest.py` connecting to `warehouse_test` is fine. If that is too much setup today, keep the pure checksum test and add the database test in Module 12's CI lesson.)
+
+## Prove it
+
+- [ ] `raw.exams` and `raw.scanner_events` contain the expected row counts
+- [ ] Running the loader twice leaves counts identical (checksum proof saved in `docs/`)
+- [ ] `raw.load_manifest` has one row per file, with checksum and row count
+- [ ] Empty `room` values are NULL, not empty strings
+- [ ] The loader exits non-zero when the database is unreachable
+- [ ] `delete` and `copy` are visibly inside one `with conn.transaction():` block
+
+> [!tip] This is the artefact to show
+> "Here is my loader; here is the checksum proof that it is idempotent" is a stronger interview answer than any amount of tool name-dropping. You now have that.
